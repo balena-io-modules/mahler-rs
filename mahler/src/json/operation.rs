@@ -1,9 +1,8 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use super::patch::{AddOperation, PatchOperation, RemoveOperation, ReplaceOperation};
 use super::path::Path;
-use super::value::Value;
+use super::{AddOperation, PatchOperation, RemoveOperation, ReplaceOperation, Value};
 
 use crate::serde::{ser::SerializeMap, Serialize, Serializer};
 
@@ -15,77 +14,57 @@ pub enum Operation {
     Delete { path: Path },
 }
 
+/// The kind of an [`Operation`], without its path or value
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum OperationKind {
+    Create,
+    Update,
+    Delete,
+}
+
 impl Serialize for Operation {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        use Operation::*;
-        match self {
-            Create { path, value } => {
-                let mut map = serializer.serialize_map(Some(3))?;
-                map.serialize_entry("op", "create")?;
-                map.serialize_entry("path", path)?;
-                map.serialize_entry("value", value)?;
-                map.end()
-            }
-            Update { path, value } => {
-                let mut map = serializer.serialize_map(Some(3))?;
-                map.serialize_entry("op", "update")?;
-                map.serialize_entry("path", path)?;
-                map.serialize_entry("value", value)?;
-                map.end()
-            }
-            Delete { path } => {
-                let mut map = serializer.serialize_map(Some(2))?;
-                map.serialize_entry("op", "delete")?;
-                map.serialize_entry("path", path)?;
-                map.end()
-            }
+        let (op, path, value) = match self {
+            Operation::Create { path, value } => ("create", path, Some(value)),
+            Operation::Update { path, value } => ("update", path, Some(value)),
+            Operation::Delete { path } => ("delete", path, None),
+        };
+        let mut map = serializer.serialize_map(Some(2 + usize::from(value.is_some())))?;
+        map.serialize_entry("op", op)?;
+        map.serialize_entry("path", path)?;
+        if let Some(value) = value {
+            map.serialize_entry("value", value)?;
         }
+        map.end()
     }
 }
 
 impl Operation {
     /// Return the operation path
     pub fn path(&self) -> &Path {
-        use Operation::*;
-        match *self {
-            Create { ref path, .. } => path,
-            Update { ref path, .. } => path,
-            Delete { ref path, .. } => path,
+        match self {
+            Operation::Create { path, .. }
+            | Operation::Update { path, .. }
+            | Operation::Delete { path } => path,
+        }
+    }
+
+    pub(crate) fn kind(&self) -> OperationKind {
+        match self {
+            Operation::Create { .. } => OperationKind::Create,
+            Operation::Update { .. } => OperationKind::Update,
+            Operation::Delete { .. } => OperationKind::Delete,
         }
     }
 }
 
 impl fmt::Display for Operation {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use Operation::*;
-
-        write!(fmt, "{{")?;
-        match *self {
-            Create {
-                ref path,
-                ref value,
-            } => {
-                write!(fmt, "\"op\": \"create\",")?;
-                write!(fmt, "\"path\": {path},")?;
-                write!(fmt, "\"value\": {value}")?;
-            }
-            Update {
-                ref path,
-                ref value,
-            } => {
-                write!(fmt, "\"op\": \"update\",")?;
-                write!(fmt, "\"path\": {path},")?;
-                write!(fmt, "\"value\": {value}")?;
-            }
-            Delete { ref path } => {
-                write!(fmt, "\"op\": \"delete\",")?;
-                write!(fmt, "\"path\": {path}")?;
-            }
-        }
-        write!(fmt, "}}")
+        let json = serde_json::to_string(self).map_err(|_| fmt::Error)?;
+        fmt.write_str(&json)
     }
 }
 
@@ -103,9 +82,8 @@ impl From<PatchOperation> for Operation {
             PatchOperation::Remove(RemoveOperation { path }) => Operation::Delete {
                 path: Path::new(&path),
             },
-            // move/copy/test are not supported, but it is not necessary as they are not
-            // never returned by json_patch::diff
-            _ => unreachable!("unsuppported operation {op}"),
+            // move/copy/test are never returned by json_patch::diff
+            _ => unreachable!("unsupported operation {op}"),
         }
     }
 }
@@ -118,14 +96,7 @@ impl PartialOrd for Operation {
 
 impl Ord for Operation {
     fn cmp(&self, other: &Self) -> Ordering {
-        let thispath = self.path().as_ref();
-        let otherpath = other.path().as_ref();
-
-        // Order operations by path length
-        thispath
-            .count()
-            .cmp(&otherpath.count())
-            .then(thispath.cmp(otherpath))
+        self.path().cmp(other.path())
     }
 }
 
@@ -150,13 +121,16 @@ pub enum OperationMatcher {
 impl OperationMatcher {
     /// Returns true if the matcher allows the given operation
     pub fn matches(&self, operation: &Operation) -> bool {
-        use OperationMatcher::*;
-        match *self {
-            None => false,
-            Any => true,
-            Create => matches!(operation, Operation::Create { .. }),
-            Update => matches!(operation, Operation::Update { .. }),
-            Delete => matches!(operation, Operation::Delete { .. }),
+        self.matches_kind(operation.kind())
+    }
+
+    pub(crate) fn matches_kind(&self, kind: OperationKind) -> bool {
+        match self {
+            OperationMatcher::None => false,
+            OperationMatcher::Any => true,
+            OperationMatcher::Create => kind == OperationKind::Create,
+            OperationMatcher::Update => kind == OperationKind::Update,
+            OperationMatcher::Delete => kind == OperationKind::Delete,
         }
     }
 

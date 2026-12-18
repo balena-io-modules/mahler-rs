@@ -8,7 +8,7 @@ use tracing::{field, instrument, trace, trace_span, warn, Span};
 
 use crate::dag::Dag;
 use crate::error::{Error, ErrorKind};
-use crate::json::{Operation, OperationMatcher, Patch, PatchOperation, Path, Value};
+use crate::json::{OperationKind, OperationMatcher, Patch, PatchOperation, Path, Value};
 use crate::result::Result;
 use crate::runtime::{Context, System};
 use crate::state::State;
@@ -35,7 +35,7 @@ fn hash_state(state: &System) -> u64 {
 /// Build the list of candidate plans for one search iteration by evaluating each
 /// distance operation against matching jobs in the domain.
 fn build_candidates(
-    distance_operations: Vec<Operation>,
+    distance_operations: Vec<(Path, OperationKind)>,
     db: &Domain,
     cur_state: &System,
     tgt: &Value,
@@ -43,8 +43,8 @@ fn build_candidates(
 ) -> Result<Vec<Candidate>> {
     let mut candidates: Vec<Candidate> = Vec::new();
 
-    'ops: for op in distance_operations {
-        let path = op.path();
+    'ops: for (path, kind) in distance_operations {
+        let path = &path;
 
         // skip the path if any parent path has an exception
         if path_exceptions.iter().any(|(p, _)| p.is_prefix_of(path)) {
@@ -62,7 +62,7 @@ fn build_candidates(
 
             // if there are any exceptions that apply to the context, add the path to
             // the list and skip the path
-            for exception in exceptions.filter(|e| e.operation().matches(&op)) {
+            for exception in exceptions.filter(|e| e.operation().matches_kind(kind)) {
                 if exception.test(cur_state, &context)? {
                     path_exceptions.push((path.clone(), exception.description(&context)?));
                     continue 'ops;
@@ -80,7 +80,7 @@ fn build_candidates(
             };
 
             // Look for jobs matching the operation
-            for job in jobs.filter(|j| j.operation().matches(&op)) {
+            for job in jobs.filter(|j| j.operation().matches_kind(kind)) {
                 let task = job.new_task(context.clone());
 
                 // Try applying this task to the current state
@@ -155,8 +155,7 @@ where
         visited_states.insert(hash_state(&cur_state));
 
         // Compute the difference between current and target state
-        let skipped: Vec<Path> = path_exceptions.iter().map(|(p, _)| p.clone()).collect();
-        let distance = Distance::new(&cur, tgt, &skipped);
+        let distance = Distance::new(&cur, tgt, path_exceptions.iter().map(|(p, _)| p));
 
         // If there are no more operations, we've reached the goal
         if distance.is_empty() {

@@ -7,12 +7,11 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
 
 use crate::serde;
 
-use super::{State, StateDeserializer};
+use super::State;
 
 /// A list of State values (newtype over Vec).
 ///
@@ -137,51 +136,19 @@ impl<T: fmt::Debug> fmt::Debug for List<T> {
 }
 
 impl<T: serde::Serialize> serde::Serialize for List<T> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for item in &self.0 {
-            seq.serialize_element(&item)?;
-        }
-        seq.end()
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
     }
 }
 
 impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for List<T> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_seq(ListVisitor::<T>(PhantomData))
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::deserialize(deserializer).map(List)
     }
 }
 
 impl<T: State> State for List<T> {
     type Target = List<T::Target>;
-}
-
-struct ListVisitor<T>(PhantomData<T>);
-
-impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for ListVisitor<T> {
-    type Value = List<T>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a list")
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: serde::de::SeqAccess<'de>,
-    {
-        let mut vec = Vec::new();
-        while let Some(elem) = seq.next_element_seed(StateDeserializer::<T>(PhantomData))? {
-            vec.push(elem);
-        }
-        Ok(List(vec))
-    }
 }
 
 /// A set of State values (newtype over BTreeSet).
@@ -284,25 +251,14 @@ impl<T: Ord + fmt::Debug> fmt::Debug for Set<T> {
 }
 
 impl<T: serde::Serialize + Ord> serde::Serialize for Set<T> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for item in &self.0 {
-            seq.serialize_element(&item)?;
-        }
-        seq.end()
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
     }
 }
 
 impl<'de, T: serde::Deserialize<'de> + Ord> serde::Deserialize<'de> for Set<T> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_seq(SetVisitor::<T>(PhantomData))
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        BTreeSet::deserialize(deserializer).map(Set)
     }
 }
 
@@ -311,27 +267,6 @@ where
     T::Target: Ord,
 {
     type Target = Set<T::Target>;
-}
-
-struct SetVisitor<T>(PhantomData<T>);
-
-impl<'de, T: serde::Deserialize<'de> + Ord> serde::de::Visitor<'de> for SetVisitor<T> {
-    type Value = Set<T>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a set")
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: serde::de::SeqAccess<'de>,
-    {
-        let mut set = BTreeSet::new();
-        while let Some(elem) = seq.next_element_seed(StateDeserializer::<T>(PhantomData))? {
-            set.insert(elem);
-        }
-        Ok(Set(set))
-    }
 }
 
 /// A map of State keys to State values (newtype over BTreeMap).
@@ -460,27 +395,16 @@ impl<K: Ord, V> Index<&K> for Map<K, V> {
 }
 
 impl<K: serde::Serialize + Ord, V: serde::Serialize> serde::Serialize for Map<K, V> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (k, v) in &self.0 {
-            map.serialize_entry(&k, &v)?;
-        }
-        map.end()
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
     }
 }
 
 impl<'de, K: serde::Deserialize<'de> + Ord, V: serde::Deserialize<'de>> serde::Deserialize<'de>
     for Map<K, V>
 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_map(MapVisitor::<K, V>(PhantomData))
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        BTreeMap::deserialize(deserializer).map(Map)
     }
 }
 
@@ -489,32 +413,6 @@ where
     K::Target: Ord,
 {
     type Target = Map<K::Target, V::Target>;
-}
-
-struct MapVisitor<K, V>(PhantomData<(K, V)>);
-
-impl<'de, K: serde::Deserialize<'de> + Ord, V: serde::Deserialize<'de>> serde::de::Visitor<'de>
-    for MapVisitor<K, V>
-{
-    type Value = Map<K, V>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a map")
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: serde::de::MapAccess<'de>,
-    {
-        let mut result = BTreeMap::new();
-        while let Some((key, value)) = map.next_entry_seed(
-            StateDeserializer::<K>(PhantomData),
-            StateDeserializer::<V>(PhantomData),
-        )? {
-            result.insert(key, value);
-        }
-        Ok(Map(result))
-    }
 }
 
 /// Creates a `List<T>` from a list of expressions.
