@@ -835,6 +835,11 @@ impl<O: State> Worker<O, Ready> {
     where
         T: Borrow<O::Target>,
     {
+        Ok(self.plan(tgt.borrow())?.map(|(workflow, _)| workflow))
+    }
+
+    /// Find a plan to reach the target, returning the workflow and the expected final state
+    fn plan(&self, tgt: &O::Target) -> Result<Option<(Workflow, System)>> {
         let Ready {
             domain,
             system,
@@ -842,14 +847,11 @@ impl<O: State> Worker<O, Ready> {
             ..
         } = &self.inner;
 
-        let mut workflow = planner::find_workflow_to_target::<O>(domain, system, tgt.borrow())?;
-
-        // Attach worker metadata
-        if let Some(w) = workflow.as_mut() {
-            w.worker_id = *worker_id;
-        }
-
-        Ok(workflow)
+        let plan = planner::find_workflow_to_target::<O>(domain, system, tgt)?;
+        Ok(plan.map(|(mut workflow, system)| {
+            workflow.worker_id = *worker_id;
+            (workflow, system)
+        }))
     }
 
     /// Search for the full workflow to apply for the given target: the convergence plan to get
@@ -857,7 +859,7 @@ impl<O: State> Worker<O, Ready> {
     /// appended at the end
     ///
     /// This is the plan executed by [`seek_target`](Worker::seek_target). It behaves like
-    /// [`find_plan`](Worker::find_workflow), except that registered hooks
+    /// [`find_plan`](Worker::find_plan), except that registered hooks
     /// are evaluated in registration order against the simulated post-workflow state and
     /// concatenated sequentially after all planned tasks. Hooks are planned even when the main
     /// workflow is empty, so a pending hook trigger (e.g. from a previous interrupted run) still
@@ -886,18 +888,16 @@ impl<O: State> Worker<O, Ready> {
         T: Borrow<O::Target>,
     {
         let tgt = tgt.borrow();
-        let mut workflow = self.find_plan(tgt)?;
+        let Some((mut workflow, mut system)) = self.plan(tgt)? else {
+            return Ok(None);
+        };
 
-        if let Some(w) = workflow.as_mut() {
-            // hooks are planned against the simulated post-workflow state
-            let mut system = w.apply_changes(&self.inner.system)?;
+        // hooks are planned against the simulated post-workflow state and
+        // appended at the end of the plan
+        let hooks = self.find_hooks(&mut system, tgt)?;
+        workflow.concat(hooks);
 
-            // concatenate pending hooks at the end of the plan
-            let hooks = self.find_hooks(&mut system, tgt)?;
-            w.concat(hooks);
-        }
-
-        Ok(workflow)
+        Ok(Some(workflow))
     }
 
     /// Plan registered hooks in registration order against the given state

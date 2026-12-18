@@ -9,23 +9,48 @@ use crate::json::PathArgs;
 use crate::result::Result;
 use crate::task::Id as TaskId;
 
+/// A router storing a set of values for each route
+#[derive(Debug, Clone)]
+struct Routes<T>(Router<BTreeSet<T>>);
+
+impl<T> Default for Routes<T> {
+    fn default() -> Self {
+        Self(Router::new())
+    }
+}
+
+impl<T: Ord> Routes<T> {
+    /// Add a value to the set for the route
+    ///
+    /// # Panics
+    ///
+    /// This function will panic if the route is not valid
+    fn insert(&mut self, route: &str, value: T) {
+        let mut set = self.0.remove(route).unwrap_or_default();
+        set.insert(value);
+        self.0.insert(route, set).expect("route should be valid");
+    }
+
+    /// Find the values matching the path, along with the route arguments
+    fn at(&self, path: &str) -> Option<(PathArgs, Iter<'_, T>)> {
+        self.0
+            .at(path)
+            .ok()
+            .map(|matched| (PathArgs::from(matched.params), matched.value.iter()))
+    }
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct Domain {
-    // The router stores a list of jobs matching a route
-    jobs: Router<BTreeSet<Job>>,
-    // List of exceptions matching a route
-    exceptions: Router<BTreeSet<Exception>>,
+    jobs: Routes<Job>,
+    exceptions: Routes<Exception>,
     // The index stores the reverse relation of task id to a route
     index: HashMap<TaskId, String>,
 }
 
 impl Domain {
     pub fn new() -> Self {
-        Self {
-            jobs: Router::new(),
-            exceptions: Router::new(),
-            index: HashMap::new(),
-        }
+        Self::default()
     }
 
     /// Add a job to a domain
@@ -40,27 +65,11 @@ impl Domain {
     }
 
     pub fn insert_job(&mut self, route: &'static str, job: Job) {
-        // TODO: it would be great to figure out a way to validate
-        // that the pointer is valid for the parent state at compile time
-        let Self {
-            ref mut jobs,
-            ref mut index,
-            ..
-        } = self;
-
         let task_id = job.id();
-
-        // Remove the route from the router if it exists or create
-        // a new set if it doesn't
-        let mut queue = jobs.remove(route).unwrap_or_default();
-        queue.insert(job);
-
-        // (re)insert the queue to the router, we should not have
-        // conflicts here
-        jobs.insert(route, queue).expect("route should be valid");
+        self.jobs.insert(route, job);
 
         // Only allow one assignment of a job to a route
-        if let Some(oldroute) = index.insert(task_id, String::from(route)) {
+        if let Some(oldroute) = self.index.insert(task_id, String::from(route)) {
             if oldroute != route {
                 panic!(
                     "cannot assign '{task_id}' to route '{route}', a previous assignment exists to '{oldroute}'"
@@ -70,21 +79,9 @@ impl Domain {
     }
 
     /// Add an exception to the domain
-    pub fn exception(self, route: &'static str, exception: Exception) -> Self {
-        let Self { mut exceptions, .. } = self;
-
-        // Remove the route from the router if it exists or create
-        // a new set if it doesn't
-        let mut queue = exceptions.remove(route).unwrap_or_default();
-        queue.insert(exception);
-
-        // (re)insert the queue to the router, we should not have
-        // conflicts here
-        exceptions
-            .insert(route, queue)
-            .expect("route should be valid");
-
-        Self { exceptions, ..self }
+    pub fn exception(mut self, route: &'static str, exception: Exception) -> Self {
+        self.exceptions.insert(route, exception);
+        self
     }
 
     pub fn jobs<const N: usize>(self, route: &'static str, list: [Job; N]) -> Self {
@@ -92,137 +89,83 @@ impl Domain {
             .fold(self, |domain, job| domain.job(route, job))
     }
 
-    /// Find the path that matches the given task id, replacing the path arguments
-    /// from the provided list
+    /// Find the path that matches the given task id, replacing the route parameters
+    /// (`{param}` or `{*param}`) with the values from the provided arguments
     ///
-    /// It will also remove any unused args from the
-    /// PathArgs passed as argument. This is not a great interface, but
-    /// it allows to parse only once
+    /// Unused arguments are removed from `args`, and the remaining ones are sorted in the order
+    /// they appear in the route. Escaped braces (`{{` and `}}`) are kept as literal braces.
     pub(crate) fn find_path(&self, task_id: TaskId, args: &mut PathArgs) -> Result<String> {
-        if let Some(route) = self.index.get(&task_id) {
-            let mut route = route.clone();
-            let mut replacements = Vec::new();
-            // Track used keys with their position in the route for ordering
-            let mut used_keys: Vec<(usize, String)> = Vec::new();
-
-            // Step 1: Look for any `{param}` or `{*param}` references
-            // for every key in the argument list. If there any escaped params {{param}}, replace them
-            // with a temp placeholder.
-            for (k, v) in args.iter() {
-                let param = format!("{{{k}}}");
-                let wildcard_param = format!("{{*{k}}}");
-                let escaped_param = format!("{{{{{k}}}}}");
-
-                // Replace escaped parameters with a temp placeholder, but do not mark as used
-                let placeholder = format!("__ESCAPED_{k}__");
-                route = route.replace(&escaped_param, &placeholder);
-
-                // Only mark as used if actual replacement occurs
-                let pos = route.find(&param).or_else(|| route.find(&wildcard_param));
-                if let Some(pos) = pos {
-                    used_keys.push((pos, k.to_string()));
-                    replacements.push((param, v.clone()));
-                    replacements.push((wildcard_param, v.clone()));
-                }
-            }
-
-            // Apply replacements
-            for (param, value) in replacements {
-                route = route.replace(&param, &value);
-            }
-
-            // Convert any other `{{param}}` → `{param}`
-            let mut final_route = String::new();
-            let mut chars = route.chars().peekable();
-            let mut missing_args = Vec::new();
-
-            while let Some(c) = chars.next() {
-                if c == '{' && chars.peek() == Some(&'{') {
-                    chars.next(); // Skip second '{'
-                    final_route.push('{');
-                } else if c == '}' && chars.peek() == Some(&'}') {
-                    chars.next(); // Skip second '}'
-                    final_route.push('}');
-                } else if c == '{' {
-                    let mut placeholder = String::from("{");
-                    while let Some(&next) = chars.peek() {
-                        placeholder.push(next);
-                        chars.next();
-                        if next == '}' {
-                            break;
-                        }
-                    }
-
-                    if placeholder.ends_with('}') {
-                        missing_args.push(placeholder.clone());
-                    }
-
-                    final_route.push_str(&placeholder);
-                } else {
-                    final_route.push(c);
-                }
-            }
-
-            // If there are non escaped {param} in the list, then these
-            // arguments are missing a value and we need to fail
-            if !missing_args.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::MissingArgs,
-                    format!(
-                        "missing required arguments for job '{task_id}': {}",
-                        missing_args.join(", ")
-                    ),
-                ));
-            }
-
-            // Restore escaped parameters
-            for (k, _) in args.iter() {
-                let placeholder = format!("__ESCAPED_{k}__");
-                let param = format!("{{{k}}}");
-                final_route = final_route.replace(&placeholder, &param);
-            }
-
-            // Retain only the used keys, sorted by the order they appear in the route
-            used_keys.sort_by_key(|(pos, _)| *pos);
-            args.retain(|(k, _)| used_keys.iter().any(|(_, uk)| uk.as_str() == k.as_ref()));
-            args.sort_by_key(|(k, _)| {
-                used_keys
-                    .iter()
-                    .position(|(_, uk)| uk.as_str() == k.as_ref())
-                    .unwrap_or(usize::MAX)
-            });
-
-            Ok(final_route)
-        } else {
-            Err(Error::new(
+        let route = self.index.get(&task_id).ok_or_else(|| {
+            Error::new(
                 ErrorKind::UnregisteredJob,
                 format!("{task_id} not in domain"),
-            ))
+            )
+        })?;
+
+        let mut path = String::with_capacity(route.len());
+        let mut used: Vec<&str> = Vec::new();
+        let mut missing: Vec<&str> = Vec::new();
+        let mut rest = route.as_str();
+        while let Some(c) = rest.chars().next() {
+            if rest.starts_with("{{") || rest.starts_with("}}") {
+                path.push(c);
+                rest = &rest[2..];
+                continue;
+            }
+
+            // a parameter `{name}` or `{*name}`, an unterminated brace is kept as is
+            let param = (c == '{').then(|| rest.find('}')).flatten();
+            let Some(end) = param else {
+                path.push(c);
+                rest = &rest[c.len_utf8()..];
+                continue;
+            };
+
+            let placeholder = &rest[..=end];
+            let name = placeholder[1..end].trim_start_matches('*');
+            match args.iter().find(|(k, _)| k.as_ref() == name) {
+                Some((_, value)) => {
+                    path.push_str(value);
+                    if !used.contains(&name) {
+                        used.push(name);
+                    }
+                }
+                None => missing.push(placeholder),
+            }
+            rest = &rest[end + 1..];
         }
+
+        if !missing.is_empty() {
+            return Err(Error::new(
+                ErrorKind::MissingArgs,
+                format!(
+                    "missing required arguments for job '{task_id}': {}",
+                    missing.join(", ")
+                ),
+            ));
+        }
+
+        args.retain(|(k, _)| used.contains(&k.as_ref()));
+        args.sort_by_key(|(k, _)| used.iter().position(|u| *u == k.as_ref()));
+
+        Ok(path)
     }
 
     /// Find a job given the path and the id
     pub fn find_job(&self, path: &str, task_id: TaskId) -> Option<&Job> {
         self.jobs
             .at(path)
-            .ok()
-            .and_then(|matched| matched.value.iter().find(|job| job.id() == task_id))
+            .and_then(|(_, mut jobs)| jobs.find(|job| job.id() == task_id))
     }
 
     /// Find [`Job`] matches for the given path in the domain
     pub fn find_matching_jobs(&self, path: &str) -> Option<(PathArgs, Iter<'_, Job>)> {
-        self.jobs
-            .at(path)
-            .map(|matched| (PathArgs::from(matched.params), matched.value.iter()))
-            .ok()
+        self.jobs.at(path)
     }
 
     /// Find [`Exception`] matches for the given path in the domain
     pub fn find_matching_exceptions(&self, path: &str) -> Option<(PathArgs, Iter<'_, Exception>)> {
-        self.exceptions
-            .at(path)
-            .map(|matched| (PathArgs::from(matched.params), matched.value.iter()))
-            .ok()
+        self.exceptions.at(path)
     }
 }
 

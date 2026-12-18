@@ -54,11 +54,6 @@ impl System {
         &self.state
     }
 
-    /// Get a mutable reference to the inner system state as a [json::Value](`Value`)
-    pub fn inner_state_mut(&mut self) -> &mut Value {
-        &mut self.state
-    }
-
     /// Try to deserialize the inner system state into the desired type
     pub fn state<S>(&self) -> Result<S>
     where

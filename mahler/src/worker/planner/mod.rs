@@ -110,13 +110,13 @@ fn build_candidates(
 /// The search is greedy: at each step the best candidate is applied and the
 /// search never backtracks.
 ///
-/// The final state of the system can be obtained with [`Workflow::apply_changes`]
+/// Returns the workflow and the expected state of the system after running it
 #[instrument(level = "trace", skip_all, err(level = "trace"))]
 pub fn find_workflow_to_target<T>(
     db: &Domain,
     system: &System,
     tgt: &T::Target,
-) -> Result<Option<Workflow>>
+) -> Result<Option<(Workflow, System)>>
 where
     T: State,
 {
@@ -141,6 +141,7 @@ where
 
     // Number of steps applied to the plan so far
     let mut depth = 0;
+    visited_states.insert(hash_state(&cur_state));
     loop {
         // Prevent infinite recursion (e.g., from buggy tasks or recursive methods)
         if depth >= MAX_DEPTH {
@@ -152,8 +153,6 @@ where
         let cur = cur_state
             .state::<T::Target>()
             .and_then(|s| serde_json::to_value(s).map_err(Error::from))?;
-
-        visited_states.insert(hash_state(&cur_state));
 
         // Compute the difference between current and target state
         let distance = Distance::new(&cur, tgt, path_exceptions.iter().map(|(p, _)| p));
@@ -173,7 +172,7 @@ where
                 })
                 .collect();
 
-            return Ok(Some(workflow));
+            return Ok(Some((workflow, cur_state)));
         }
 
         if stalled {
@@ -211,7 +210,7 @@ where
             let mut new_state = cur_state.clone();
             new_state.patch(&Patch(plan.changes))?;
 
-            if !visited_states.contains(&hash_state(&new_state)) {
+            if visited_states.insert(hash_state(&new_state)) {
                 trace!(path=%path,op=%operation,partial_plan=%plan.dag, "selected candidate");
                 next = Some((new_state, plan.dag));
                 break;

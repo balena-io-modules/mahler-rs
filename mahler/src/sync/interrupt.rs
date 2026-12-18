@@ -67,11 +67,13 @@ impl Interrupt {
 
     /// Waits asynchronously until the interrupt is set
     pub async fn wait(&self) {
+        // Create the notification future before checking the flag, a `Notified`
+        // receives `notify_waiters` wakeups from the moment it is created, so a
+        // trigger between the check and the await is not lost
+        let notified = self.notify.notified();
         if self.is_set() {
             return;
         }
-
-        // Otherwise wait to be notified
-        self.notify.notified().await;
+        notified.await;
     }
 }
