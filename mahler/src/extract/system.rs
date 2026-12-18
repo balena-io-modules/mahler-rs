@@ -1,4 +1,3 @@
-use crate::error::{Error, ErrorKind};
 use crate::result::Result;
 use crate::runtime::{Channel, Context, FromSystem, System as SystemState};
 use crate::serde::de::DeserializeOwned;
@@ -41,11 +40,7 @@ pub struct System<S>(pub S);
 
 impl<S: DeserializeOwned> FromSystem for System<S> {
     fn from_system(system: &SystemState, _: &Context, _: &Channel) -> Result<Self> {
-        // This will fail if the value cannot be deserialized into the target type
-        let state = serde_json::from_value::<S>(system.inner_state().clone())
-            .map_err(|e| Error::new(ErrorKind::CannotDeserializeArg, e))?;
-
-        Ok(Self(state))
+        super::deserialize(system.inner_state()).map(Self)
     }
 
     // The System extractor allows a handler to read from anywhere

@@ -64,8 +64,7 @@ impl System {
     where
         S: DeserializeOwned,
     {
-        let s = serde_json::from_value(self.state.clone())?;
-        Ok(s)
+        Ok(S::deserialize(&self.state)?)
     }
 
     /// Apply a JSON patch to the inner system state

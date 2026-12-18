@@ -1,5 +1,6 @@
 use super::channel::Channel;
 use super::context::Context;
+use super::from_context::FromContext;
 use super::system::System;
 
 use crate::result::Result;
@@ -18,5 +19,13 @@ pub trait FromSystem: Sized {
     /// that the extractor is not scoped.
     fn is_scoped() -> bool {
         true
+    }
+}
+
+/// Extractors that only need the task context can be used anywhere a [`FromSystem`]
+/// extractor is expected
+impl<T: FromContext> FromSystem for T {
+    fn from_system(_: &System, context: &Context, _: &Channel) -> Result<Self> {
+        T::from_context(context)
     }
 }

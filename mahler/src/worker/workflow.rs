@@ -11,7 +11,7 @@ use crate::error::{AggregateError, Error, ErrorKind};
 use crate::json::{Operation, Patch, PatchOperation, RemoveOperation, ReplaceOperation, Value};
 use crate::runtime::{Channel, System};
 use crate::sync::{channel, Interrupt, Reader, Sender};
-use crate::task::Action;
+use crate::task::Task as Action;
 
 #[derive(Clone)]
 /// Utility type to encode a single work unit in a workflow

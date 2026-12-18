@@ -1,5 +1,5 @@
 use super::effect::Effect;
-use super::{Action, Method, Task};
+use super::Task;
 use crate::runtime::Id;
 
 use crate::description::Description;
@@ -122,7 +122,7 @@ macro_rules! impl_action_handler {
 
             fn into_task(self) -> Task {
                 let is_scoped = true $(&& $ty::is_scoped())*;
-                Action::new(self, Context::default(), is_scoped).into()
+                Task::action(self, is_scoped)
             }
         }
     };
@@ -175,7 +175,7 @@ macro_rules! impl_method_handler {
 
 
             fn into_task(self) -> Task {
-                Method::new(self, Context::default()).into()
+                Task::method(self)
             }
         }
     };

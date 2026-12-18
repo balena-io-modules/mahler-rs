@@ -315,35 +315,19 @@ impl<T: DeserializeOwned> FromSystem for View<T> {
         // At this point we assume that if the pointer cannot be
         // resolved is because the value does not exist yet unless
         // the parent is a scalar
-        let (state, initial): (T, Value) = match pointer.resolve(root) {
-            Ok(value) => (
-                serde_json::from_value::<T>(value.clone())
-                    .map_err(|e| Error::new(ErrorKind::CannotDeserializeArg, e))?,
-                value.clone(),
-            ),
-            Err(e) => match e {
-                ResolveError::NotFound { .. } => (
-                    // if the value does not exist, see if we can deserialize null into the type
-                    serde_json::from_value::<T>(Value::Null)
-                        .map_err(|e| Error::new(ErrorKind::CannotDeserializeArg, e))?,
-                    Value::Null,
-                ),
-                ResolveError::OutOfBounds { .. } => (
-                    // the value may be a new index in an array, try to deserialize null
-                    serde_json::from_value::<T>(Value::Null)
-                        .map_err(|e| Error::new(ErrorKind::CannotDeserializeArg, e))?,
-                    Value::Null,
-                ),
-                _ => {
-                    // The remaining errors are Unreachable and FailedToParse index
-                    // both of which mean the user given route is invalid
-                    return Err(Error::internal(e));
-                }
-            },
+        let initial = match pointer.resolve(root) {
+            Ok(value) => value,
+            // the value does not exist yet or is a new index in an array,
+            // see if we can deserialize null into the type
+            Err(ResolveError::NotFound { .. } | ResolveError::OutOfBounds { .. }) => &Value::Null,
+            // The remaining errors are Unreachable and FailedToParse index
+            // both of which mean the user given route is invalid
+            Err(e) => return Err(Error::internal(e)),
         };
+        let state = super::deserialize(initial)?;
 
         Ok(View::new(
-            initial,
+            initial.clone(),
             state,
             context.path.clone(),
             channel.clone(),

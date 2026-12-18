@@ -2,6 +2,7 @@
 
 use std::borrow::Borrow;
 use std::pin::pin;
+use std::sync::Arc;
 use std::time::Instant;
 
 use async_stream::try_stream;
@@ -995,7 +996,7 @@ impl<O: State> Worker<O, Ready> {
     ///
     /// The returned workflow may be empty if no hook conditions are pending.
     fn find_hooks(&self, system: &mut System, tgt: &O::Target) -> Result<Workflow> {
-        let tgt = serde_json::to_value(tgt).map_err(Error::from)?;
+        let tgt = Arc::new(serde_json::to_value(tgt).map_err(Error::from)?);
 
         let Ready {
             domain,
@@ -1015,7 +1016,7 @@ impl<O: State> Worker<O, Ready> {
                 .ok_or(Error::internal("hook job not found in worker domain"))?;
 
             let task = job.new_task(Context {
-                target: tgt.clone(),
+                target: Arc::clone(&tgt),
                 ..Context::new().with_path("")
             });
 
@@ -1249,9 +1250,11 @@ impl<O: State> Worker<O, Ready> {
 
         // there is no global target when running a single task, so the current state
         // is used instead
-        task.context_mut().target = system
-            .state::<O::Target>()
-            .and_then(|s| serde_json::to_value(s).map_err(Error::from))?;
+        task.context_mut().target = Arc::new(
+            system
+                .state::<O::Target>()
+                .and_then(|s| serde_json::to_value(s).map_err(Error::from))?,
+        );
 
         // look for a workflow for the task, the simulated state is discarded
         let mut workflow = match planner::find_workflow_for_task(task, domain, system) {

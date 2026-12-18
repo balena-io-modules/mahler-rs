@@ -120,3 +120,13 @@ pub use res::*;
 pub use system::*;
 pub use target::*;
 pub use view::*;
+
+use crate::error::{Error, ErrorKind};
+use crate::json::Value;
+use crate::result::Result;
+use crate::serde::de::DeserializeOwned;
+
+/// Deserialize an extractor argument from a borrowed JSON value
+fn deserialize<T: DeserializeOwned>(value: &Value) -> Result<T> {
+    T::deserialize(value).map_err(|e| Error::new(ErrorKind::CannotDeserializeArg, e))
+}

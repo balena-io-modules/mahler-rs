@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use jsonptr::{PointerBuf, Token};
 
 use crate::json::{Path, PathArgs, Value};
@@ -6,7 +8,9 @@ use crate::json::{Path, PathArgs, Value};
 /// Describes the Task applicability context
 pub struct Context {
     /// The global target passed to the planner
-    pub target: Value,
+    ///
+    /// This is shared by every task created during a planning run
+    pub target: Arc<Value>,
 
     /// A specific target passed to the task as an
     /// override via with_target
@@ -52,6 +56,17 @@ impl Context {
         let encoded = Token::from(value).encoded().to_owned();
         args.insert(key, encoded);
         Self { args, ..self }
+    }
+
+    /// Return the target for the task: the override set via `with_target` if any, or the
+    /// global target at the task path. Returns `Null` if the path does not exist on the target.
+    pub fn local_target(&self) -> &Value {
+        self.target_override.as_ref().unwrap_or_else(|| {
+            self.path
+                .as_ref()
+                .resolve(self.target.as_ref())
+                .unwrap_or(&Value::Null)
+        })
     }
 
     /// Return a new context with the provided path arguments
