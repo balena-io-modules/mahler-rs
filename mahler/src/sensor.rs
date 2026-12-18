@@ -69,7 +69,7 @@ use tokio_stream::{Stream, StreamExt};
 use crate::error::Error;
 use crate::json::{PathArgs, Value};
 use crate::result::Result;
-use crate::runtime::{Channel, Context, FromSystem, Id, System};
+use crate::runtime::{CallWith, Channel, Context, Id, System};
 use crate::serde::Serialize;
 
 /// A boxed stream of JSON values that sensors produce
@@ -127,40 +127,16 @@ where
     }
 }
 
-// Macro to implement SensorHandler for functions with varying numbers of FromContext extractors
-macro_rules! impl_sensor_handler {
-    (
-        $($ty:ident),*
-    ) => {
-        #[allow(non_snake_case, unused)]
-        impl<F, $($ty,)* U, S> SensorBuilder<($($ty,)*), U> for F
-        where
-            F: Fn($($ty,)*) -> S + Clone + Send + Sync + 'static,
-            S: IntoSensorStream<U>,
-            $($ty: FromSystem + Send,)*
-        {
-            fn call(&self, system: &System, context: &Context) -> Result<SensorStream> {
-                $(
-                    let $ty = $ty::from_system(system, context, &Channel::detached())?;
-                )*
-
-                let stream = (self)($($ty,)*);
-                Ok(stream.into_sensor_stream())
-            }
-        }
-    };
+impl<F, T, S, U> SensorBuilder<T, U> for F
+where
+    F: CallWith<T, Output = S>,
+    S: IntoSensorStream<U>,
+{
+    fn call(&self, system: &System, context: &Context) -> Result<SensorStream> {
+        self.call_with(system, context, &Channel::detached())
+            .map(IntoSensorStream::into_sensor_stream)
+    }
 }
-
-// Implement for 0-8 extractors
-impl_sensor_handler!();
-impl_sensor_handler!(T1);
-impl_sensor_handler!(T1, T2);
-impl_sensor_handler!(T1, T2, T3);
-impl_sensor_handler!(T1, T2, T3, T4);
-impl_sensor_handler!(T1, T2, T3, T4, T5);
-impl_sensor_handler!(T1, T2, T3, T4, T5, T6);
-impl_sensor_handler!(T1, T2, T3, T4, T5, T6, T7);
-impl_sensor_handler!(T1, T2, T3, T4, T5, T6, T7, T8);
 
 /// Type alias for the sensor factory function
 type SensorBuilderRef = Arc<dyn Fn(&System, &Context) -> Result<SensorStream> + Send + Sync>;

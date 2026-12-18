@@ -5,7 +5,7 @@ use crate::runtime::Id;
 use crate::description::Description;
 use crate::error::Error;
 use crate::json::Patch;
-use crate::runtime::{Channel, Context, FromSystem, System};
+use crate::runtime::{CallWith, Channel, Context, System};
 use crate::serde::Serialize;
 
 /// Trait for functions that can be converted into tasks
@@ -91,109 +91,43 @@ pub trait Handler<T, O, I = O>: Clone + Sync + Send + 'static {
     }
 }
 
-macro_rules! impl_action_handler {
-    (
-        $first:ident, $($ty:ident),*
-    ) => {
-        #[allow(non_snake_case, unused)]
-        impl<F, $($ty,)* Res, I> Handler<($($ty,)*), Patch, I> for F
-        where
-            F: Fn($($ty,)*) -> Res + Clone + Send + Sync +'static,
-            Res: Into<Effect<Patch, Error, I>> + Send,
-            $($ty: FromSystem,)*
-            I: Send + 'static
-        {
+impl<F, T, R, I> Handler<T, Patch, I> for F
+where
+    F: CallWith<T, Output = R>,
+    R: Into<Effect<Patch, Error, I>>,
+    I: Send + 'static,
+{
+    fn call(
+        &self,
+        system: &System,
+        context: &Context,
+        channel: &Channel,
+    ) -> Effect<Patch, Error, I> {
+        self.call_with(system, context, channel)
+            .map_or_else(Effect::from_error, Into::into)
+    }
 
-            fn call(&self, system: &System, context: &Context, channel: &Channel) -> Effect<Patch, Error, I>{
-                $(
-                    let $ty = match $ty::from_system(system, context, channel) {
-                        Ok(value) => value,
-                        Err(failure) => {
-                            return Effect::from_error(failure.into())
-                        }
-                    };
-                )*
-
-                let res = (self)($($ty,)*);
-
-                // Convert to effect
-                res.into()
-            }
-
-            fn into_task(self) -> Task {
-                let is_scoped = true $(&& $ty::is_scoped())*;
-                Task::action(self, is_scoped)
-            }
-        }
-    };
+    fn into_task(self) -> Task {
+        Task::action(self, F::is_scoped())
+    }
 }
 
-impl_action_handler!(T1,);
-impl_action_handler!(T1, T2);
-impl_action_handler!(T1, T2, T3);
-impl_action_handler!(T1, T2, T3, T4);
-impl_action_handler!(T1, T2, T3, T4, T5);
-impl_action_handler!(T1, T2, T3, T4, T5, T6);
-impl_action_handler!(T1, T2, T3, T4, T5, T6, T7);
-impl_action_handler!(T1, T2, T3, T4, T5, T6, T7, T8);
-impl_action_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9);
-impl_action_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
-impl_action_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
-impl_action_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
-impl_action_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13);
-impl_action_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14);
-impl_action_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15);
-impl_action_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16);
+impl<F, T, R> Handler<T, Vec<Task>> for F
+where
+    F: CallWith<T, Output = R>,
+    R: Into<Effect<Vec<Task>, Error>>,
+{
+    fn call(
+        &self,
+        system: &System,
+        context: &Context,
+        channel: &Channel,
+    ) -> Effect<Vec<Task>, Error> {
+        self.call_with(system, context, channel)
+            .map_or_else(Effect::from_error, Into::into)
+    }
 
-macro_rules! impl_method_handler {
-    (
-        $first:ident, $($ty:ident),*
-    ) => {
-        #[allow(non_snake_case, unused)]
-        impl<F, $($ty,)* Res> Handler<($($ty,)*), Vec<Task>> for F
-        where
-            F: Fn($($ty,)*) -> Res + Clone + Send + Sync +'static,
-            Res: Into<Effect<Vec<Task>, Error>>,
-            $($ty: FromSystem,)*
-        {
-
-            fn call(&self, system: &System, context: &Context, channel: &Channel) -> Effect<Vec<Task>, Error> {
-                $(
-                    let $ty = match $ty::from_system(system, context, channel) {
-                        Ok(value) => value,
-                        Err(failure) => {
-                            return Effect::from_error(failure.into())
-                        }
-                    };
-                )*
-
-                let res = (self)($($ty,)*);
-
-                // Convert to effect
-                res.into()
-            }
-
-
-            fn into_task(self) -> Task {
-                Task::method(self)
-            }
-        }
-    };
+    fn into_task(self) -> Task {
+        Task::method(self)
+    }
 }
-
-impl_method_handler!(T1,);
-impl_method_handler!(T1, T2);
-impl_method_handler!(T1, T2, T3);
-impl_method_handler!(T1, T2, T3, T4);
-impl_method_handler!(T1, T2, T3, T4, T5);
-impl_method_handler!(T1, T2, T3, T4, T5, T6);
-impl_method_handler!(T1, T2, T3, T4, T5, T6, T7);
-impl_method_handler!(T1, T2, T3, T4, T5, T6, T7, T8);
-impl_method_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9);
-impl_method_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
-impl_method_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
-impl_method_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
-impl_method_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13);
-impl_method_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14);
-impl_method_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15);
-impl_method_handler!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16);
