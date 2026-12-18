@@ -470,7 +470,7 @@ fn fmt_seq<T: fmt::Display>(
 #[macro_export]
 macro_rules! seq {
     ($($value:expr),* $(,)?) => {
-        Dag::seq([$($value),*])
+        $crate::dag::Dag::seq([$($value),*])
     };
 }
 
@@ -488,7 +488,7 @@ macro_rules! seq {
 #[macro_export]
 macro_rules! dag {
     ($($branch:expr),* $(,)?) => {
-        Dag::new([$($branch),*])
+        $crate::dag::Dag::new([$($branch),*])
     };
 }
 
@@ -504,11 +504,13 @@ macro_rules! dag {
 macro_rules! par {
     // If the input is a list of values (strings, etc.), convert each to a single-element Dag
     ($($value:expr),* $(,)?) => {
-        Dag::new([
-            $(Dag::seq([$value])),*
+        $crate::dag::Dag::new([
+            $($crate::dag::Dag::seq([$value])),*
         ])
     }
 }
+
+pub use crate::{dag, par, seq};
 
 /// DAG execution status
 pub enum ExecutionStatus {

@@ -11,7 +11,6 @@ use crate::error::{AggregateError, Error, ErrorKind};
 use crate::json::{Operation, Patch, PatchOperation, RemoveOperation, ReplaceOperation, Value};
 use crate::runtime::{Channel, System};
 use crate::sync::{channel, Interrupt, Reader, Sender};
-use crate::system_ext::SystemExt;
 use crate::task::Action;
 
 #[derive(Clone)]

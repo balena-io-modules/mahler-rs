@@ -201,37 +201,21 @@ version = "0.28.0"
 dependencies = [
  "async-stream",
  "async-trait",
+ "dedent",
+ "futures",
  "json-patch",
  "jsonptr",
- "mahler-core",
  "mahler-derive",
  "matchit",
  "pretty_assertions",
  "serde",
+ "serde_core",
  "serde_json",
  "thiserror",
  "tokio",
  "tokio-stream",
  "tokio-test",
  "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "mahler-core"
-version = "0.28.0"
-dependencies = [
- "async-trait",
- "dedent",
- "futures",
- "json-patch",
- "jsonptr",
- "mahler",
- "matchit",
- "pretty_assertions",
- "serde_core",
- "serde_json",
- "tokio",
  "tracing-subscriber",
 ]
 

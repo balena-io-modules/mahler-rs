@@ -68,6 +68,11 @@ impl System {
         Ok(s)
     }
 
+    /// Apply a JSON patch to the inner system state
+    pub fn patch(&mut self, changes: &[crate::json::PatchOperation]) -> Result<()> {
+        json_patch::patch(&mut self.state, changes).map_err(crate::error::Error::internal)
+    }
+
     /// Update the system resources
     pub fn set_resources(&mut self, resources: Resources) {
         self.resources = resources;

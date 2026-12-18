@@ -12,7 +12,6 @@ use crate::json::{Operation, OperationMatcher, Patch, PatchOperation, Path, Valu
 use crate::result::Result;
 use crate::runtime::{Context, System};
 use crate::state::State;
-use crate::system_ext::SystemExt;
 use crate::task::{Method, Task};
 
 use super::domain::Domain;

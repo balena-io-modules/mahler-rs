@@ -9,8 +9,13 @@ use crate::serde::{self, Deserialize, Serialize};
 
 mod collections;
 
-// Re-export collection types
 pub use collections::{List, Map, Set};
+
+pub use crate::{list, map, set};
+
+#[cfg(feature = "derive")]
+#[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
+pub use mahler_derive::*;
 
 /// The State trait defines types that can be used in Mahler's state management.
 ///

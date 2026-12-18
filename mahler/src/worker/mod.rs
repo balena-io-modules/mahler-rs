@@ -19,7 +19,6 @@ use crate::sensor::{Sensor, SensorBuilder, SensorRouter, SensorStream};
 use crate::serde::{de::DeserializeOwned, Serialize};
 use crate::state::State;
 use crate::sync::{channel, rw_lock, Interrupt, Reader, WithAck, Writer};
-use crate::system_ext::SystemExt;
 use crate::task::{Id as TaskId, Task};
 
 mod auto_interrupt;
@@ -1939,7 +1938,7 @@ mod tests {
             results.len() >= 4,
             "Expected at least 4 updates, got {}: {:?}",
             results.len(),
-            &results
+            results
         );
 
         assert_eq!(results[0], 1);
@@ -2006,7 +2005,7 @@ mod tests {
             results.len() >= 4,
             "Expected at least 4 updates, got {}: {:?}",
             results.len(),
-            &results
+            results
         );
 
         // We should see the intermediate results before the roll-back

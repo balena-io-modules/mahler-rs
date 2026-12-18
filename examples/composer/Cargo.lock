@@ -510,15 +510,16 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "mahler"
-version = "0.27.2"
+version = "0.28.0"
 dependencies = [
  "async-stream",
  "async-trait",
+ "futures",
  "json-patch",
  "jsonptr",
- "mahler-core",
  "mahler-derive",
  "matchit",
+ "serde_core",
  "serde_json",
  "tokio",
  "tokio-stream",
@@ -526,22 +527,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "mahler-core"
-version = "0.27.2"
-dependencies = [
- "async-trait",
- "futures",
- "json-patch",
- "jsonptr",
- "matchit",
- "serde_core",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "mahler-derive"
-version = "0.27.2"
+version = "0.28.0"
 dependencies = [
  "proc-macro2",
  "quote",

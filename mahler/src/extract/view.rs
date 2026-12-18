@@ -380,7 +380,6 @@ mod tests {
     use super::*;
     use crate::runtime::System;
     use crate::state::State;
-    use crate::system_ext::SystemExt;
 
     use json_patch::Patch;
     use pretty_assertions::assert_eq;
