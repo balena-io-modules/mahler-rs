@@ -1,10 +1,17 @@
+use futures::future::{self, BoxFuture, FutureExt};
 use std::convert::Infallible;
 use std::future::Future;
-use std::pin::Pin;
 
-type IOResult<O, E> = Pin<Box<dyn Future<Output = Result<O, E>> + Send>>;
-type IO<O, E = Infallible, I = O> = Box<dyn FnOnce(I) -> IOResult<O, E> + Send>;
-type Pure<O, E, I> = Box<dyn FnOnce(I) -> Result<O, E> + Send>;
+/// Whether an effect is being simulated or executed
+enum Mode {
+    Pure,
+    Run,
+}
+
+/// A deferred computation, the effectful part only runs in [`Mode::Run`]
+///
+/// In [`Mode::Pure`] the returned future is always ready.
+type Thunk<O, E> = Box<dyn FnOnce(Mode) -> BoxFuture<'static, Result<O, E>> + Send>;
 
 /// Encode pure and IO operations on a single type
 ///
@@ -15,155 +22,104 @@ type Pure<O, E, I> = Box<dyn FnOnce(I) -> Result<O, E> + Send>;
 /// `Effect` is used as a return type for the Job handler to allow the planner to safely test the
 /// Job effect without actually having to run the function.
 ///
-/// An effect may be `Pure`, meaning it has no side-effects (is just a value), or `IO`, meaning it
+/// An effect may be pure, meaning it has no side-effects (is just a value), or IO, meaning it
 /// has pure and effectful computations.
-pub enum Effect<O, E = Infallible, I = O> {
+pub struct Effect<O, E = Infallible>(Inner<O, E>);
+
+enum Inner<O, E> {
     /// Pure computation with no side-effects
     Pure(Result<O, E>),
     /// Effectful computation
-    IO {
-        /// Input type
-        input: Result<I, E>,
-        /// Pure computation on the input type
-        pure: Pure<O, E, I>,
-        /// Effectful operation for the given input
-        io: IO<O, E, I>,
-    },
+    IO(Thunk<O, E>),
 }
 
-impl<O, E> Effect<O, E> {
+impl<O: Send + 'static, E: Send + 'static> Effect<O, E> {
     /// Create a pure `Effect`
     pub fn of(o: O) -> Self {
-        Effect::Pure(Ok(o))
+        Self::from_result(Ok(o))
+    }
+
+    /// Create a pure effect from an `Error`
+    pub(crate) fn from_error(e: E) -> Self {
+        Self::from_result(Err(e))
+    }
+
+    /// Create a pure effect from a `Result`
+    pub(crate) fn from_result(res: Result<O, E>) -> Self {
+        Effect(Inner::Pure(res))
     }
 
     /// Convert the effect to an effectful computation
     ///
-    /// Allows providing an computation to apply to the input value that performs side-effects on the
-    /// underlying system.
-    pub fn with_io<
-        F: FnOnce(O) -> Res + Send + 'static,
-        Res: Future<Output = Result<O, E>> + Send,
-    >(
-        self,
-        f: F,
-    ) -> Effect<O, E>
+    /// The function receives the output of the pure computation, and it is only called
+    /// when the effect is [run](Effect::run).
+    pub fn with_io<F, Res>(self, f: F) -> Effect<O, E>
     where
-        O: Send + 'static,
+        F: FnOnce(O) -> Res + Send + 'static,
+        Res: Future<Output = Result<O, E>> + Send + 'static,
     {
-        let io: IO<O, E> = Box::new(|o| Box::pin(async { f(o).await }));
-        let pure = Box::new(|o| Ok(o));
-        match self {
-            Effect::Pure(output) => Effect::IO {
-                input: output,
-                pure,
-                io,
-            },
-            Effect::IO { input, .. } => Effect::IO { input, pure, io },
-        }
+        let input = self.pure();
+        Effect(Inner::IO(Box::new(move |mode| match (mode, input) {
+            (Mode::Run, Ok(o)) => f(o).boxed(),
+            (_, input) => future::ready(input).boxed(),
+        })))
     }
-}
 
-impl<T: 'static, E: 'static, I: Send + 'static> Effect<T, E, I> {
-    /// Create a pure effect from an `Error`
-    pub(crate) fn from_error(e: E) -> Self {
-        Effect::Pure(Err(e))
+    /// Apply `f` to the result of the effect, in both its pure and effectful parts
+    fn then<O1, E1, F>(self, f: F) -> Effect<O1, E1>
+    where
+        O1: Send + 'static,
+        E1: Send + 'static,
+        F: FnOnce(Result<O, E>) -> Result<O1, E1> + Send + 'static,
+    {
+        match self.0 {
+            Inner::Pure(output) => Effect::from_result(f(output)),
+            Inner::IO(thunk) => Effect(Inner::IO(Box::new(move |mode| thunk(mode).map(f).boxed()))),
+        }
     }
 
     /// Transform the effect output type using a pure function
-    pub fn map<O, F: FnOnce(T) -> O + Clone + Send + 'static>(self, fu: F) -> Effect<O, E, I> {
-        match self {
-            Effect::Pure(output) => Effect::Pure(output.map(fu)),
-            Effect::IO { input, pure, io } => {
-                let fc = fu.clone();
-                Effect::IO {
-                    input,
-                    pure: Box::new(|i| pure(i).map(fc)),
-                    io: Box::new(|i| {
-                        Box::pin(async {
-                            let o = io(i).await?;
-                            Ok(fu(o))
-                        })
-                    }),
-                }
-            }
-        }
-    }
-
-    /// Apply a transformation function to the effectful part of the Effect
-    pub fn map_io<F: FnOnce(T) -> T + Send + 'static>(self, fu: F) -> Effect<T, E, I> {
-        match self {
-            Effect::Pure(output) => Effect::Pure(output),
-            Effect::IO { input, pure, io } => Effect::IO {
-                input,
-                pure,
-                io: Box::new(|i| {
-                    Box::pin(async {
-                        let o = io(i).await?;
-                        Ok(fu(o))
-                    })
-                }),
-            },
-        }
+    pub fn map<O1, F>(self, f: F) -> Effect<O1, E>
+    where
+        O1: Send + 'static,
+        F: FnOnce(O) -> O1 + Send + 'static,
+    {
+        self.then(|res| res.map(f))
     }
 
     /// Transform the effect output type using a pure function returning a Result
-    pub fn and_then<O, F: FnOnce(T) -> Result<O, E> + Clone + Send + 'static>(
-        self,
-        fu: F,
-    ) -> Effect<O, E, I> {
-        match self {
-            Effect::Pure(output) => Effect::Pure(output.and_then(fu)),
-            Effect::IO { input, pure, io } => {
-                let fc = fu.clone();
-                Effect::IO {
-                    input,
-                    pure: Box::new(|i| pure(i).and_then(fc)),
-                    io: Box::new(|i| {
-                        Box::pin(async {
-                            let o = io(i).await?;
-                            fu(o)
-                        })
-                    }),
-                }
-            }
-        }
+    pub fn and_then<O1, F>(self, f: F) -> Effect<O1, E>
+    where
+        O1: Send + 'static,
+        F: FnOnce(O) -> Result<O1, E> + Send + 'static,
+    {
+        self.then(|res| res.and_then(f))
     }
 
     /// Transform the error type of the Effect
-    pub fn map_err<E1, F: FnOnce(E) -> E1 + Clone + Send + 'static>(
-        self,
-        fe: F,
-    ) -> Effect<T, E1, I> {
-        match self {
-            Effect::Pure(output) => Effect::Pure(output.map_err(fe)),
-            Effect::IO { input, pure, io } => {
-                let fc1 = fe.clone();
-                let fc2 = fe.clone();
-                Effect::IO {
-                    input: input.map_err(fc1),
-                    pure: Box::new(|i| pure(i).map_err(fc2)),
-                    io: Box::new(|i| Box::pin(async { io(i).await.map_err(fe) })),
-                }
-            }
-        }
+    pub fn map_err<E1, F>(self, f: F) -> Effect<O, E1>
+    where
+        E1: Send + 'static,
+        F: FnOnce(E) -> E1 + Send + 'static,
+    {
+        self.then(|res| res.map_err(f))
     }
 
     /// Run the *pure* part of the Effect
-    pub fn pure(self) -> Result<T, E> {
-        match self {
-            Effect::Pure(output) => output,
-            Effect::IO { input, pure, .. } => input.and_then(pure),
+    pub fn pure(self) -> Result<O, E> {
+        match self.0 {
+            Inner::Pure(output) => output,
+            Inner::IO(thunk) => thunk(Mode::Pure)
+                .now_or_never()
+                .expect("the pure part of an effect should complete immediately"),
         }
     }
+
     /// Run the effectful (IO) part of the effect
-    pub async fn run(self) -> Result<T, E> {
-        match self {
-            Effect::Pure(output) => output,
-            Effect::IO { input, io, .. } => {
-                let i = input?;
-                io(i).await
-            }
+    pub async fn run(self) -> Result<O, E> {
+        match self.0 {
+            Inner::Pure(output) => output,
+            Inner::IO(thunk) => thunk(Mode::Run).await,
         }
     }
 }

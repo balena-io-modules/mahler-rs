@@ -69,7 +69,7 @@ impl<T, E> IO<T, E> {
     }
 }
 
-impl<T: Send + 'static, E: 'static> IO<T, E> {
+impl<T: Send + 'static, E: Send + 'static> IO<T, E> {
     /// Transform the output returned by the operation
     ///
     /// Applies a function over both the pure and effectful parts of the type.
@@ -93,7 +93,7 @@ impl<T: Send + 'static, E: 'static> IO<T, E> {
     /// ```
     pub fn map<F>(self, fu: F) -> Self
     where
-        F: FnOnce(View<T>) -> View<T> + Clone + Send + 'static,
+        F: FnOnce(View<T>) -> View<T> + Send + 'static,
     {
         use IO::*;
         match self {
@@ -126,7 +126,7 @@ impl<T: Send + 'static, E: 'static> IO<T, E> {
     /// ```
     pub fn and_then<F>(self, fu: F) -> Self
     where
-        F: FnOnce(View<T>) -> Result<View<T>, E> + Clone + Send + 'static,
+        F: FnOnce(View<T>) -> Result<View<T>, E> + Send + 'static,
     {
         use IO::*;
         match self {
@@ -159,7 +159,8 @@ impl<T: Send + 'static, E: 'static> IO<T, E> {
     /// ```
     pub fn map_err<E1, F>(self, fe: F) -> IO<T, E1>
     where
-        F: FnOnce(E) -> E1 + Clone + Send + 'static,
+        E1: Send + 'static,
+        F: FnOnce(E) -> E1 + Send + 'static,
     {
         use IO::*;
         match self {
@@ -174,7 +175,7 @@ impl<T: Send + 'static, E: 'static> IO<T, E> {
 /// This conversion allows IO operations to be executed by the workflow engine.
 /// Any I/O errors are wrapped as [`Error`] with [`ErrorKind::Runtime`] and the final
 /// result is converted to a JSON patch representing the state changes.
-impl<T, E> From<IO<T, E>> for Effect<Patch, Error, View<T>>
+impl<T, E> From<IO<T, E>> for Effect<Patch, Error>
 where
     T: Serialize + Send + 'static,
     E: std::error::Error + Send + Sync + 'static,
@@ -239,8 +240,9 @@ where
 pub fn with_io<T, E, F, Res>(pure: View<T>, io: F) -> IO<T, E>
 where
     T: Send + 'static,
+    E: Send + 'static,
     F: FnOnce(View<T>) -> Res + Send + 'static,
-    Res: Future<Output = Result<View<T>, E>> + Send,
+    Res: Future<Output = Result<View<T>, E>> + Send + 'static,
 {
     IO::Result(Outcome(Effect::of(pure).with_io(io)))
 }

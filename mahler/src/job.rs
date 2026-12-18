@@ -69,10 +69,9 @@ impl Job {
 macro_rules! define_job {
     ($func_name:ident, $operation:expr) => {
         #[doc = concat!("Create a new `Job` for the [`", stringify!($operation), "`] operation.")]
-        pub fn $func_name<H, T, O, I>(handler: H) -> Job
+        pub fn $func_name<H, T, O>(handler: H) -> Job
         where
-            H: Handler<T, O, I>,
-            I: 'static,
+            H: Handler<T, O>,
         {
             Job::new(handler.into_task(), $operation)
         }

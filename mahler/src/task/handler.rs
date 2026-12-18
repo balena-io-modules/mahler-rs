@@ -13,12 +13,12 @@ use crate::serde::Serialize;
 /// A Handler is any function that accepts zero or more "[extractors](`crate::extract`)" as
 /// arguments and returns something that can be converted into an Effect on the
 /// system.
-pub trait Handler<T, O, I = O>: Clone + Sync + Send + 'static {
+pub trait Handler<T, O>: Clone + Sync + Send + 'static {
     /// Execute the handler
     ///
     /// This is never called directly by the library users but it is used by mahler to simulate or
     /// run the handler on the system in the right context
-    fn call(&self, system: &System, context: &Context, channel: &Channel) -> Effect<O, Error, I>;
+    fn call(&self, system: &System, context: &Context, channel: &Channel) -> Effect<O, Error>;
 
     /// Get the unique identifier of the job handler
     ///
@@ -91,18 +91,12 @@ pub trait Handler<T, O, I = O>: Clone + Sync + Send + 'static {
     }
 }
 
-impl<F, T, R, I> Handler<T, Patch, I> for F
+impl<F, T, R> Handler<T, Patch> for F
 where
     F: CallWith<T, Output = R>,
-    R: Into<Effect<Patch, Error, I>>,
-    I: Send + 'static,
+    R: Into<Effect<Patch, Error>>,
 {
-    fn call(
-        &self,
-        system: &System,
-        context: &Context,
-        channel: &Channel,
-    ) -> Effect<Patch, Error, I> {
+    fn call(&self, system: &System, context: &Context, channel: &Channel) -> Effect<Patch, Error> {
         self.call_with(system, context, channel)
             .map_or_else(Effect::from_error, Into::into)
     }

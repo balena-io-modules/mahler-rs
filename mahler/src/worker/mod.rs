@@ -50,17 +50,11 @@ pub trait IntoHook<M>: sealed::Sealed<M> {
     fn into_hook(self) -> Job;
 }
 
-impl<H, T, U, I> sealed::Sealed<(T, U, I)> for H
-where
-    H: crate::task::Handler<T, U, I>,
-    I: 'static,
-{
-}
+impl<H, T, U> sealed::Sealed<(T, U)> for H where H: crate::task::Handler<T, U> {}
 
-impl<H, T, U, I> IntoHook<(T, U, I)> for H
+impl<H, T, U> IntoHook<(T, U)> for H
 where
-    H: crate::task::Handler<T, U, I>,
-    I: 'static,
+    H: crate::task::Handler<T, U>,
 {
     fn into_hook(self) -> Job {
         crate::job::none(self)

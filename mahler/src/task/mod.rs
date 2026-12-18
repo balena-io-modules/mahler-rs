@@ -88,10 +88,9 @@ impl Task {
         }
     }
 
-    pub(crate) fn action<H, T, I>(handler: H, scoped: bool) -> Self
+    pub(crate) fn action<H, T>(handler: H, scoped: bool) -> Self
     where
-        H: Handler<T, Patch, I>,
-        I: Send + 'static,
+        H: Handler<T, Patch>,
     {
         let dry_run_handler = handler.clone();
         Self::new(
