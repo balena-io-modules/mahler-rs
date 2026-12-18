@@ -4,6 +4,7 @@ use std::fmt::Display;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+use super::Value;
 use crate::serde::{Serialize, Serializer};
 
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
@@ -177,6 +178,28 @@ impl<K: AsRef<str>, V: Into<String>> From<Vec<(K, V)>> for PathArgs {
                 .collect(),
         )
     }
+}
+
+/// Iterate over the direct children of a JSON value, along with their paths
+pub(crate) fn children<'a>(
+    path: &'a Pointer,
+    value: &'a Value,
+) -> impl Iterator<Item = (PointerBuf, &'a Value)> + 'a {
+    let (object, array) = match value {
+        Value::Object(obj) => (Some(obj), None),
+        Value::Array(arr) => (None, Some(arr)),
+        _ => (None, None),
+    };
+    let object = object
+        .into_iter()
+        .flatten()
+        .map(move |(k, v)| (path.with_trailing_token(k), v));
+    let array = array
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(move |(i, v)| (path.with_trailing_token(i), v));
+    object.chain(array)
 }
 
 #[cfg(test)]

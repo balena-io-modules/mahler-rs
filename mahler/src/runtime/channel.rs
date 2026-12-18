@@ -39,25 +39,12 @@ impl Channel {
         Self { sender: None }
     }
 
-    /// Communicate the changes to the global state
-    pub async fn send(&self, changes: Patch) -> Result<()> {
+    /// Communicate the changes to the global state, optionally updating the task
+    /// rollback checkpoint
+    pub async fn send(&self, changes: Patch, checkpoint: Option<Value>) -> Result<()> {
         if let Some(sender) = self.sender.as_ref() {
             sender
-                .send((changes, None))
-                .await
-                .map_err(Error::internal)?;
-        }
-        Ok(())
-    }
-
-    /// Communicate changes and update the checkpoint
-    ///
-    /// Like [`send`](Channel::send), but also sends the given value as the
-    /// current checkpoint alongside the patch.
-    pub async fn send_and_commit(&self, changes: Patch, checkpoint: Value) -> Result<()> {
-        if let Some(sender) = self.sender.as_ref() {
-            sender
-                .send((changes, Some(checkpoint)))
+                .send((changes, checkpoint))
                 .await
                 .map_err(Error::internal)?;
         }

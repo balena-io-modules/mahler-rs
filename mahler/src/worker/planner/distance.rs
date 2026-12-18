@@ -1,9 +1,9 @@
 use json_patch::{diff, Patch};
-use jsonptr::{Pointer, PointerBuf};
+use jsonptr::Pointer;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::json::{Operation, OperationKind, Path, Value};
+use crate::json::{children, Operation, OperationKind, Path, Value};
 
 #[derive(Debug)]
 pub struct Distance {
@@ -15,24 +15,10 @@ pub struct Distance {
 
 /// Insert a delete operation for every descendant of the value at `path`
 fn insert_delete_ops(ops: &mut BTreeMap<Path, OperationKind>, path: &Pointer, value: &Value) {
-    let mut queue = vec![(path.to_buf(), value)];
-    while let Some((path, value)) = queue.pop() {
-        let children: Box<dyn Iterator<Item = (PointerBuf, &Value)>> = match value {
-            Value::Object(obj) => {
-                Box::new(obj.iter().map(|(k, v)| (path.with_trailing_token(k), v)))
-            }
-            Value::Array(arr) => Box::new(
-                arr.iter()
-                    .enumerate()
-                    .map(|(i, v)| (path.with_trailing_token(i), v)),
-            ),
-            _ => continue,
-        };
-        for (child, v) in children {
-            ops.entry(Path::new(&child))
-                .or_insert(OperationKind::Delete);
-            queue.push((child, v));
-        }
+    for (child, v) in children(path, value) {
+        ops.entry(Path::new(&child))
+            .or_insert(OperationKind::Delete);
+        insert_delete_ops(ops, &child, v);
     }
 }
 

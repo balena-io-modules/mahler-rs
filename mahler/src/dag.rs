@@ -513,7 +513,7 @@ macro_rules! par {
 pub use crate::{dag, par, seq};
 
 /// DAG execution status
-pub enum ExecutionStatus {
+pub(crate) enum ExecutionStatus {
     /// All tasks in the DAG were executed
     Completed,
 
@@ -525,7 +525,7 @@ pub enum ExecutionStatus {
 ///
 /// Workflow items implementing this trait can be executed as part of a DAG (workflow) execution.
 #[async_trait]
-pub trait Task {
+pub(crate) trait Task {
     /// The input type for the Task
     type Input;
 
@@ -621,25 +621,21 @@ where
     Ok(())
 }
 
-impl<T> Dag<T>
+/// Run the DAG
+pub(crate) async fn execute<T>(
+    dag: &Dag<T>,
+    input: &Reader<T::Input>,
+    channel: Sender<T::Changes>,
+    interrupt: Interrupt,
+) -> Result<ExecutionStatus, AggregateError<T::Error>>
 where
     T: Task,
     T::Input: Clone,
 {
-    /// Run the DAG
-    ///
-    /// This is only available for DAG items that implement Task
-    pub async fn execute(
-        self,
-        input: &Reader<T::Input>,
-        channel: Sender<T::Changes>,
-        interrupt: Interrupt,
-    ) -> Result<ExecutionStatus, AggregateError<T::Error>> {
-        match exec_seq(&self, input, &channel, &interrupt).await {
-            Ok(()) => Ok(ExecutionStatus::Completed),
-            Err(ExecError::Interrupted) => Ok(ExecutionStatus::Interrupted),
-            Err(ExecError::Failure(errors)) => Err(AggregateError(errors)),
-        }
+    match exec_seq(dag, input, &channel, &interrupt).await {
+        Ok(()) => Ok(ExecutionStatus::Completed),
+        Err(ExecError::Interrupted) => Ok(ExecutionStatus::Interrupted),
+        Err(ExecError::Failure(errors)) => Err(AggregateError(errors)),
     }
 }
 
@@ -1046,7 +1042,7 @@ mod tests {
             }
         });
 
-        let result = dag.execute(&reader, tx, sigint).await;
+        let result = execute(&dag, &reader, tx, sigint).await;
         assert!(matches!(result, Ok(ExecutionStatus::Completed)));
         assert_eq!(count_atomic.load(Ordering::Relaxed), 3);
     }
@@ -1109,7 +1105,7 @@ mod tests {
             });
         }
 
-        let exec_result = dag.execute(&input, tx, sigint).await;
+        let exec_result = execute(&dag, &input, tx, sigint).await;
         let elapsed = start.elapsed();
         assert!(matches!(exec_result, Ok(ExecutionStatus::Completed)));
 
@@ -1165,7 +1161,7 @@ mod tests {
             interrupt_clone.trigger();
         });
 
-        let exec_result = dag.execute(&input, tx, interrupt).await;
+        let exec_result = execute(&dag, &input, tx, interrupt).await;
 
         assert!(matches!(exec_result, Ok(ExecutionStatus::Interrupted)));
 
@@ -1252,7 +1248,7 @@ mod tests {
             });
         }
 
-        let exec_result = dag.execute(&input, tx, interrupt).await;
+        let exec_result = execute(&dag, &input, tx, interrupt).await;
 
         assert!(exec_result.is_err(), "Expected execution to fail on error");
 

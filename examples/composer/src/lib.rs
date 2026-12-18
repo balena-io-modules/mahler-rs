@@ -663,7 +663,7 @@ mod tests {
 
     use bollard::query_parameters::{ListContainersOptions, PruneImagesOptions};
     use mahler::dag::{dag, seq, Dag};
-    use mahler::worker::{FindWorkflow, RunTask, SeekStatus, SeekTarget};
+    use mahler::worker::SeekStatus;
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use tracing_subscriber::fmt::{self, format::FmtSpan};
@@ -744,6 +744,7 @@ mod tests {
 
         let (state, _) = create_worker()
             .initial_state(Project::new(PROJECT_NAME))
+            .unwrap()
             .run_task(fetch_image.with_arg("image_name", "alpine:3.18"))
             .await
             .unwrap();
@@ -775,6 +776,7 @@ mod tests {
         // Seeking the target must succeed
         let (state, status) = create_worker()
             .initial_state(Project::new(PROJECT_NAME))
+            .unwrap()
             .seek_target(target.clone())
             .await
             .unwrap();
@@ -823,8 +825,9 @@ mod tests {
         }))
         .unwrap();
 
-        let (_, workflow) = create_worker()
+        let workflow = create_worker()
             .initial_state(initial_state)
+            .unwrap()
             .find_workflow(target)
             .unwrap();
         let expected: Dag<&str> = seq!(
@@ -865,8 +868,9 @@ mod tests {
         }))
         .unwrap();
 
-        let (_, workflow) = create_worker()
+        let workflow = create_worker()
             .initial_state(initial_state)
+            .unwrap()
             .find_workflow(target)
             .unwrap();
         let expected: Dag<&str> = seq!(
@@ -908,8 +912,9 @@ mod tests {
         }))
         .unwrap();
 
-        let (_, workflow) = create_worker()
+        let workflow = create_worker()
             .initial_state(initial_state)
+            .unwrap()
             .find_workflow(target)
             .unwrap();
         let expected: Dag<&str> = dag!(
@@ -956,8 +961,9 @@ mod tests {
         }))
         .unwrap();
 
-        let (_, workflow) = create_worker()
+        let workflow = create_worker()
             .initial_state(initial_state)
+            .unwrap()
             .find_workflow(target)
             .unwrap();
         let expected: Dag<&str> = seq!("start container for service 'my-service'",);
@@ -989,8 +995,9 @@ mod tests {
         }))
         .unwrap();
 
-        let (_, workflow) = create_worker()
+        let workflow = create_worker()
             .initial_state(initial_state)
+            .unwrap()
             .find_workflow(target)
             .unwrap();
         let expected: Dag<&str> = seq!("start container for service 'my-service'",);
@@ -1016,6 +1023,7 @@ mod tests {
         // Seeking the target must succeed
         let (state, status) = create_worker()
             .initial_state(Project::new(PROJECT_NAME))
+            .unwrap()
             .seek_target(target)
             .await
             .unwrap();
@@ -1064,6 +1072,7 @@ mod tests {
         // Seeking the target must succeed
         let (state, status) = create_worker()
             .initial_state(state)
+            .unwrap()
             .seek_target(target)
             .await
             .unwrap();
@@ -1095,6 +1104,7 @@ mod tests {
         // Seeking the target must succeed
         let (state, status) = create_worker()
             .initial_state(state)
+            .unwrap()
             .seek_target(target)
             .await
             .unwrap();
@@ -1120,6 +1130,7 @@ mod tests {
         // Seeking the target must succeed
         let (_, status) = create_worker()
             .initial_state(state)
+            .unwrap()
             .seek_target(target)
             .await
             .unwrap();

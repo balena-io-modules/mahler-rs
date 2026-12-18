@@ -6,7 +6,7 @@ use jsonptr::resolve::ResolveError;
 use std::fmt::{self, Display};
 use tracing::{info, instrument};
 
-use crate::dag::{Dag, ExecutionStatus as DagExecutionStatus, Task};
+use crate::dag::{self, Dag, ExecutionStatus, Task};
 use crate::error::{AggregateError, Error, ErrorKind};
 use crate::json::{Operation, Patch, PatchOperation, RemoveOperation, ReplaceOperation, Value};
 use crate::runtime::{Channel, System};
@@ -216,24 +216,6 @@ pub struct Workflow {
     pub(super) worker_id: u64,
 }
 
-/// Runtime status of a workflow execution
-pub(super) enum WorkflowStatus {
-    /// The workflow execution terminated successfully
-    Completed,
-
-    /// The workflow execution was interrupted by user request
-    Interrupted,
-}
-
-impl From<DagExecutionStatus> for WorkflowStatus {
-    fn from(status: DagExecutionStatus) -> WorkflowStatus {
-        match status {
-            DagExecutionStatus::Completed => WorkflowStatus::Completed,
-            DagExecutionStatus::Interrupted => WorkflowStatus::Interrupted,
-        }
-    }
-}
-
 impl Workflow {
     pub(super) fn new(dag: Dag<WorkUnit>) -> Self {
         Workflow {
@@ -280,11 +262,8 @@ impl Workflow {
         sys_reader: &Reader<System>,
         patch_tx: Sender<Patch>,
         interrupt: Interrupt,
-    ) -> Result<WorkflowStatus, AggregateError<Error>> {
-        self.dag
-            .execute(sys_reader, patch_tx, interrupt)
-            .await
-            .map(|s| s.into())
+    ) -> Result<ExecutionStatus, AggregateError<Error>> {
+        dag::execute(&self.dag, sys_reader, patch_tx, interrupt).await
     }
 }
 

@@ -3,7 +3,7 @@ use json_patch::{
     ReplaceOperation, TestOperation,
 };
 use jsonptr::resolve::ResolveError;
-use jsonptr::PointerBuf;
+use jsonptr::Pointer;
 use serde_json::Value;
 use std::ops::{Deref, DerefMut};
 
@@ -15,48 +15,18 @@ use crate::serde::{de::DeserializeOwned, Serialize};
 use crate::task::IntoResult;
 
 /// Prepend the given pointer to every operation in the Patch
-fn prepend_path(pointer: PointerBuf, patch: Patch) -> Patch {
-    let Patch(changes) = patch;
-    let changes = changes
-        .into_iter()
-        .map(|op| match op {
-            PatchOperation::Replace(ReplaceOperation { path, value }) => {
-                PatchOperation::Replace(ReplaceOperation {
-                    path: pointer.concat(&path),
-                    value,
-                })
-            }
-            PatchOperation::Remove(RemoveOperation { path }) => {
-                PatchOperation::Remove(RemoveOperation {
-                    path: pointer.concat(&path),
-                })
-            }
-            PatchOperation::Add(AddOperation { path, value }) => {
-                PatchOperation::Add(AddOperation {
-                    path: pointer.concat(&path),
-                    value,
-                })
-            }
-            PatchOperation::Move(MoveOperation { from, path }) => {
-                PatchOperation::Move(MoveOperation {
-                    from,
-                    path: pointer.concat(&path),
-                })
-            }
-            PatchOperation::Copy(CopyOperation { from, path }) => {
-                PatchOperation::Copy(CopyOperation {
-                    from,
-                    path: pointer.concat(&path),
-                })
-            }
-            PatchOperation::Test(TestOperation { path, value }) => {
-                PatchOperation::Test(TestOperation {
-                    path: pointer.concat(&path),
-                    value,
-                })
-            }
-        })
-        .collect::<Vec<PatchOperation>>();
+fn prepend_path(pointer: &Pointer, Patch(mut changes): Patch) -> Patch {
+    for op in changes.iter_mut() {
+        let path = match op {
+            PatchOperation::Add(AddOperation { path, .. })
+            | PatchOperation::Remove(RemoveOperation { path })
+            | PatchOperation::Replace(ReplaceOperation { path, .. })
+            | PatchOperation::Move(MoveOperation { path, .. })
+            | PatchOperation::Copy(CopyOperation { path, .. })
+            | PatchOperation::Test(TestOperation { path, .. }) => path,
+        };
+        *path = pointer.concat(path);
+    }
     Patch(changes)
 }
 
@@ -139,22 +109,39 @@ impl<T> View<T> {
         }
     }
 
-    fn create_patch(&self, after: Value) -> Patch
+    fn create_patch(&self, after: &Value) -> Patch {
+        let path = self.path.as_ref();
+        match (&self.initial, after) {
+            (Value::Null, Value::Null) => Patch(vec![]),
+            (Value::Null, after) => Patch(vec![PatchOperation::Add(AddOperation {
+                path: path.to_buf(),
+                value: after.clone(),
+            })]),
+            (_, Value::Null) => Patch(vec![PatchOperation::Remove(RemoveOperation {
+                path: path.to_buf(),
+            })]),
+            (before, after) => prepend_path(path, diff(before, after)),
+        }
+    }
+
+    /// Send the changes to the view to the worker, optionally updating the rollback point
+    async fn sync(&mut self, commit: bool) -> Result<()>
     where
         T: Serialize,
     {
-        let path: PointerBuf = self.path.clone().into();
-        let before = &self.initial;
-
-        match (before, after) {
-            (&Value::Null, Value::Null) => Patch(vec![]),
-            (&Value::Null, after) => Patch(vec![PatchOperation::Add(AddOperation {
-                path,
-                value: after,
-            })]),
-            (_, Value::Null) => Patch(vec![PatchOperation::Remove(RemoveOperation { path })]),
-            (before, after) => prepend_path(path, diff(before, &after)),
+        // Update the view only if the channel is connected
+        if self.channel.is_detached() {
+            return Ok(());
         }
+
+        let after = serde_json::to_value(&self.state)?;
+        let changes = self.create_patch(&after);
+        let checkpoint = commit.then(|| after.clone());
+
+        // Send the changes and wait for acknowledgement
+        self.channel.send(changes, checkpoint).await?;
+        self.initial = after;
+        Ok(())
     }
 
     /// Flush the changes to the view back to the worker
@@ -204,23 +191,7 @@ impl<T> View<T> {
     where
         T: Serialize,
     {
-        // Update the view only if the channel is connected
-        if !self.channel.is_detached() {
-            // An error should be rare
-            // https://docs.rs/serde_json/latest/serde_json/fn.to_value.html#errors
-            let after = serde_json::to_value(&self.state)?;
-
-            // Create a patch from the initial state
-            let changes = self.create_patch(after.clone());
-
-            // Send the changes and wait for acknowledgement
-            self.channel.send(changes).await?;
-
-            // Update initial to match the current state
-            self.initial = after;
-        }
-
-        Ok(())
+        self.sync(false).await
     }
 
     /// Commit the current state changes, updating the rollback point.
@@ -240,13 +211,7 @@ impl<T> View<T> {
     where
         T: Serialize,
     {
-        if !self.channel.is_detached() {
-            let after = serde_json::to_value(&self.state)?;
-            let changes = self.create_patch(after.clone());
-            self.initial = after.clone();
-            self.channel.send_and_commit(changes, after).await?;
-        }
-        Ok(())
+        self.sync(true).await
     }
 
     /// Delete the value at the path pointed by the view.
@@ -353,7 +318,7 @@ impl<T: Serialize> IntoResult<Patch> for View<T> {
     fn into_result(self) -> Result<Patch> {
         // An error here should be rare
         let after = serde_json::to_value(&self.state).map_err(Error::internal)?;
-        let patch = self.create_patch(after);
+        let patch = self.create_patch(&after);
 
         Ok(patch)
     }

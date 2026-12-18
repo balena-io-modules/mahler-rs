@@ -10,10 +10,13 @@ use jsonptr::{Pointer, PointerBuf};
 use tokio_stream::{Stream, StreamExt, StreamMap};
 use tracing::{debug, info, trace, warn, Instrument, Span};
 
+use crate::dag::ExecutionStatus;
 use crate::error::{AggregateError, Error, ErrorKind};
 use crate::exception::Exception;
 use crate::job::Job;
-use crate::json::{Operation, OperationMatcher, Patch, PatchOperation, ReplaceOperation, Value};
+use crate::json::{
+    children, Operation, OperationMatcher, Patch, PatchOperation, ReplaceOperation, Value,
+};
 use crate::result::Result;
 use crate::runtime::{Context, Resources, System};
 use crate::sensor::{Sensor, SensorBuilder, SensorRouter, SensorStream};
@@ -29,7 +32,6 @@ mod workflow;
 
 use auto_interrupt::AutoInterrupt;
 use domain::Domain;
-use workflow::WorkflowStatus as InnerWorkflowStatus;
 
 pub use workflow::{Ignored, Workflow};
 
@@ -753,86 +755,6 @@ impl<O> Worker<O, Uninitialized> {
     }
 }
 
-/// Utility trait to allow chaining operations from a workflow created
-/// by calling `initial_state`
-#[async_trait::async_trait]
-pub trait SeekTarget<O: State> {
-    async fn seek_target(self, tgt: O::Target) -> Result<(O, SeekStatus)>
-    where
-        O: State + DeserializeOwned + Send + Unpin + 'static,
-        O::Target: Serialize + Send;
-}
-
-#[async_trait::async_trait]
-impl<O: State> SeekTarget<O> for Result<Worker<O, Ready>> {
-    async fn seek_target(self, tgt: O::Target) -> Result<(O, SeekStatus)>
-    where
-        O: State + DeserializeOwned + Send + Unpin + 'static,
-        O::Target: Serialize + Send,
-    {
-        let worker = self?;
-        worker.seek_target(tgt).await
-    }
-}
-
-/// Utility trait to allow chaining operations from a workflow created
-/// by calling `initial_state`
-#[async_trait::async_trait]
-pub trait RunTask<O: State> {
-    async fn run_task(self, task: Task) -> Result<(O, WorkflowStatus)>
-    where
-        O: State + DeserializeOwned + Send + Unpin + 'static;
-}
-
-#[async_trait::async_trait]
-impl<O: State> RunTask<O> for Result<Worker<O, Ready>> {
-    async fn run_task(self, task: Task) -> Result<(O, WorkflowStatus)>
-    where
-        O: State + DeserializeOwned + Send + Unpin + 'static,
-    {
-        let worker = self?;
-        worker.run_task(task).await
-    }
-}
-
-/// Utility trait to allow chaining operations from a workflow created
-/// by calling `initial_state`
-pub trait FindWorkflow<O: State> {
-    fn find_workflow<T>(self, target: T) -> Result<(Worker<O, Ready>, Option<Workflow>)>
-    where
-        T: Borrow<O::Target>;
-}
-
-impl<O: State> FindWorkflow<O> for Result<Worker<O, Ready>> {
-    fn find_workflow<T>(self, target: T) -> Result<(Worker<O, Ready>, Option<Workflow>)>
-    where
-        T: Borrow<O::Target>,
-    {
-        let worker = self?;
-        let workflow = worker.find_workflow(target)?;
-        Ok((worker, workflow))
-    }
-}
-
-/// Utility trait to allow chaining operations from a workflow created
-/// by calling `initial_state`
-pub trait FindPlan<O: State> {
-    fn find_plan<T>(self, target: T) -> Result<(Worker<O, Ready>, Option<Workflow>)>
-    where
-        T: Borrow<O::Target>;
-}
-
-impl<O: State> FindPlan<O> for Result<Worker<O, Ready>> {
-    fn find_plan<T>(self, target: T) -> Result<(Worker<O, Ready>, Option<Workflow>)>
-    where
-        T: Borrow<O::Target>,
-    {
-        let worker = self?;
-        let workflow = worker.find_plan(target)?;
-        Ok((worker, workflow))
-    }
-}
-
 // -- Worker is ready to receive a target state
 
 impl<O: State> Worker<O, Ready> {
@@ -958,28 +880,17 @@ impl<O: State> Worker<O, Ready> {
     /// # Errors
     ///
     /// Returns an error if planning fails, with the same error conditions as
-    /// [`find_workflow`](Worker::find_workflow).
+    /// [`find_plan`](Worker::find_plan).
     pub fn find_workflow<T>(&self, tgt: T) -> Result<Option<Workflow>>
     where
         T: Borrow<O::Target>,
     {
         let tgt = tgt.borrow();
+        let mut workflow = self.find_plan(tgt)?;
 
-        let Ready {
-            domain,
-            system,
-            worker_id,
-            ..
-        } = &self.inner;
-
-        let mut workflow = planner::find_workflow_to_target::<O>(domain, system, tgt)?;
-
-        // Attach worker metadata and pending hooks
         if let Some(w) = workflow.as_mut() {
-            w.worker_id = *worker_id;
-
             // hooks are planned against the simulated post-workflow state
-            let mut system = w.apply_changes(system)?;
+            let mut system = w.apply_changes(&self.inner.system)?;
 
             // concatenate pending hooks at the end of the plan
             let hooks = self.find_hooks(&mut system, tgt)?;
@@ -1117,7 +1028,7 @@ impl<O: State> Worker<O, Ready> {
         O: State + DeserializeOwned + Send + Unpin + 'static,
         O::Target: Serialize,
     {
-        let mut state = self.state()?;
+        let state = self.state()?;
 
         info!("searching workflow");
 
@@ -1156,31 +1067,8 @@ impl<O: State> Worker<O, Ready> {
                 }
             }
         }
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            debug!("will execute the following tasks:");
-            for line in workflow.to_string().lines() {
-                debug!("{line}");
-            }
-        }
-
-        let now = Instant::now();
-        info!("executing workflow");
-
-        let mut stream = std::pin::pin!(self.run_workflow(workflow));
-        let mut final_status = SeekStatus::Success;
-
-        while let Some(event) = stream.next().await {
-            match event? {
-                WorkerEvent::StateUpdated(new_state) => state = new_state,
-                WorkerEvent::WorkflowFinished(status) => {
-                    info!(time = ?now.elapsed(), "workflow executed successfully");
-                    final_status = status.into();
-                    break;
-                }
-            }
-        }
-
-        Ok((state, final_status))
+        let (state, status) = self.execute(workflow, state).await?;
+        Ok((state, status.into()))
     }
 
     /// Run a task within the context of the worker domain
@@ -1198,7 +1086,7 @@ impl<O: State> Worker<O, Ready> {
     /// use mahler::error::ErrorKind;
     /// use mahler::task::{Handler, IO, with_io, enforce};
     /// use mahler::extract::{View, Target};
-    /// use mahler::worker::{Worker, Ready, WorkflowStatus, RunTask};
+    /// use mahler::worker::{Worker, Ready, WorkflowStatus};
     /// use mahler::job::update;
     ///
     /// fn plus_one(mut counter: View<i32>, Target(target): Target<i32>) -> IO<i32> {
@@ -1216,7 +1104,7 @@ impl<O: State> Worker<O, Ready> {
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// // Setup the worker domain and resources
     /// let worker = Worker::new()
-    ///     .job("", update(plus_one)).initial_state(0);
+    ///     .job("", update(plus_one)).initial_state(0)?;
     ///
     /// // Run task emulating a target of 2 and initial state of 0
     /// let (state, status) = worker.run_task(plus_one.with_target(2)).await?;
@@ -1225,7 +1113,7 @@ impl<O: State> Worker<O, Ready> {
     ///
     /// // Run task emulating a target of 2 and initial state of 2 (condition not met)
     /// let worker = Worker::new()
-    ///     .job("", update(plus_one)).initial_state(2);
+    ///     .job("", update(plus_one)).initial_state(2)?;
     ///
     /// let err = worker.run_task(plus_one.with_target(2)).await.unwrap_err();
     /// assert_eq!(err.kind(), ErrorKind::ConditionNotMet);
@@ -1237,7 +1125,7 @@ impl<O: State> Worker<O, Ready> {
         O: State + DeserializeOwned + Send + Unpin + 'static,
         O::Target: Serialize,
     {
-        let mut state = self.state()?;
+        let state = self.state()?;
         let Ready {
             domain,
             system,
@@ -1274,6 +1162,16 @@ impl<O: State> Worker<O, Ready> {
         }
         info!(time = ?now.elapsed(), "workflow found");
 
+        self.execute(workflow, state).await
+    }
+
+    /// Run a workflow to completion, returning the final state and status
+    ///
+    /// `state` is returned as is if the workflow does not update it
+    async fn execute(self, workflow: Workflow, mut state: O) -> Result<(O, WorkflowStatus)>
+    where
+        O: State + DeserializeOwned + Send + Unpin + 'static,
+    {
         if tracing::enabled!(tracing::Level::DEBUG) {
             debug!("will execute the following tasks:");
             for line in workflow.to_string().lines() {
@@ -1285,20 +1183,17 @@ impl<O: State> Worker<O, Ready> {
         info!("executing workflow");
 
         let mut stream = std::pin::pin!(self.run_workflow(workflow));
-        let mut final_status = WorkflowStatus::Success;
-
         while let Some(event) = stream.next().await {
             match event? {
                 WorkerEvent::StateUpdated(new_state) => state = new_state,
                 WorkerEvent::WorkflowFinished(status) => {
                     info!(time = ?now.elapsed(), "workflow executed successfully");
-                    final_status = status;
-                    break;
+                    return Ok((state, status));
                 }
             }
         }
 
-        Ok((state, final_status))
+        Ok((state, WorkflowStatus::Success))
     }
 }
 
@@ -1333,30 +1228,11 @@ impl StreamState {
         })
     }
 
-    /// Helper function to extract all paths from a JSON value
+    /// Collect the paths of every descendant of a JSON value
     fn collect_paths(value: &Value, current_path: &Pointer, paths: &mut Vec<PointerBuf>) {
-        match value {
-            Value::Object(map) => {
-                for (key, v) in map {
-                    // create a new path and add it to the list
-                    let mut path = current_path.to_buf();
-                    path.push_back(key);
-                    paths.push(path.clone());
-
-                    Self::collect_paths(v, &path, paths);
-                }
-            }
-            Value::Array(arr) => {
-                for (i, v) in arr.iter().enumerate() {
-                    // create a new path and add it to the list
-                    let mut path = current_path.to_buf().clone();
-                    path.push_back(i);
-                    paths.push(path.clone());
-
-                    Self::collect_paths(v, &path, paths);
-                }
-            }
-            _ => {}
+        for (path, v) in children(current_path, value) {
+            paths.push(path.clone());
+            Self::collect_paths(v, &path, paths);
         }
     }
 
@@ -1367,8 +1243,7 @@ impl StreamState {
         sensor_router: &SensorRouter,
         sensor_streams: &mut StreamMap<PointerBuf, SensorStream>,
     ) -> Result<()> {
-        let path = pointer.to_buf();
-        if sensor_streams.contains_key(&path) {
+        if sensor_streams.contains_key(pointer) {
             return Ok(());
         }
 
@@ -1377,51 +1252,69 @@ impl StreamState {
             let context = Context::new().with_path(pointer).with_args(args);
             let stream = sensor.create_stream(system, &context)?;
 
-            sensor_streams.insert(path, stream);
+            sensor_streams.insert(pointer.to_buf(), stream);
             trace!(path = %pointer, "sensor subscription created");
         }
 
         Ok(())
     }
 
-    /// Update the state subscriptions based on the last patch
-    fn update(&mut self, system: &System, last_patch: &Patch) -> Result<()> {
-        let sensor_streams = &mut self.sensor_streams;
-        let sensor_router = &self.sensor_router;
+    /// Apply a patch to the system, update the sensor subscriptions and return the new state
+    ///
+    /// `on_conflict` maps the error returned if the patch cannot be applied
+    async fn apply<O: DeserializeOwned>(
+        &mut self,
+        patch: &Patch,
+        on_conflict: impl FnOnce(Error) -> Error,
+    ) -> Result<O> {
+        let mut system = self.system_writer.write().await;
+        system.patch(patch).map_err(on_conflict)?;
 
         // Remove subscriptions for deleted paths
-        let paths_to_remove: Vec<PointerBuf> = sensor_streams
+        let sensor_streams = &mut self.sensor_streams;
+        let removed: Vec<PointerBuf> = sensor_streams
             .keys()
             .filter(|path| path.resolve(system.inner_state()).is_err())
             .cloned()
             .collect();
-
-        for path in paths_to_remove {
+        for path in removed {
             sensor_streams.remove(&path);
             trace!(path = %path, "sensor subscription removed");
         }
 
         // Create subscriptions for paths affected by the patch
-        for patch_op in last_patch.0.iter() {
-            // Ignored removed paths as those should have been taken care by
-            // the previous step
-            if matches!(patch_op, &PatchOperation::Remove { .. }) {
+        for patch_op in patch.iter() {
+            // removed paths were handled by the previous step
+            if matches!(patch_op, PatchOperation::Remove { .. }) {
                 continue;
             }
             let change_path = patch_op.path();
-
             if let Ok(value) = change_path.resolve(system.inner_state()) {
-                let mut new_paths = Vec::new();
+                let mut new_paths = vec![change_path.to_buf()];
                 Self::collect_paths(value, change_path, &mut new_paths);
-                new_paths.push(change_path.to_buf());
-
                 for path in new_paths {
-                    StreamState::try_subscribe(system, &path, sensor_router, sensor_streams)?;
+                    Self::try_subscribe(&system, &path, &self.sensor_router, sensor_streams)?;
                 }
             }
         }
 
-        Ok(())
+        system.state::<O>()
+    }
+
+    /// Write a sensor value to the system and return the new state
+    async fn apply_sensor<O: DeserializeOwned>(
+        &mut self,
+        path: PointerBuf,
+        value: Value,
+    ) -> Result<O> {
+        let patch = Patch(vec![PatchOperation::Replace(ReplaceOperation {
+            path,
+            value,
+        })]);
+        // a failure to patch the state here probably means there is a conflict
+        // between sensors (i.e. two sensors writing to the same path)
+        self.apply(&patch, |e| Error::runtime(format!("sensor conflict: {e}")))
+            .await
     }
 }
 
@@ -1479,69 +1372,14 @@ where
                 WorkflowEvent::Patch(mut msg) => {
                     let patch = std::mem::take(&mut msg.data);
                     trace!(received=%patch);
+                    let new_state = state.apply(&patch, |e| e).await;
 
-                    // Apply patch to system
-                    let (state_result, system_copy) = {
-                        let mut system = state.system_writer.write().await;
-                        if let Err(e) = system.patch(&patch) {
-                            return Err(e)?;
-                        } else {
-                            let system_copy = system.clone();
-                            (system.state::<O>(), system_copy)
-                        }
-                    };
-                    trace!("patch successful");
-
-                    // Update sensor subscriptions
-                    let update_sensors_res = state.update(&system_copy, &patch);
-
-                    // allow the workflow to resume once the patch succeeds
+                    // allow the workflow to resume once the patch is applied
                     msg.ack();
-
-
-                    // Update sensor subscriptions
-                    if let Err(e) = update_sensors_res {
-                        return Err(e)?;
-                    } else {
-                        match state_result {
-                            Ok(new_state) => yield WorkerEvent::StateUpdated(new_state),
-                            Err(e) => {
-                                return Err(e)?;
-                            }
-                        }
-                    }
+                    yield WorkerEvent::StateUpdated(new_state?);
                 },
-                WorkflowEvent::Sensor(path, result) => {
-                    match result {
-                        Ok(value) => {
-                            let patch = Patch(vec![PatchOperation::Replace(ReplaceOperation {
-                                path: path.clone(),
-                                value,
-                            })]);
-
-                            let state_result = {
-                                let mut system = state.system_writer.write().await;
-                                // a failure to patch the state here probably means there is a
-                                // conflict between sensors (i.e. two sensors writing to the same
-                                // path)
-                                if let Err(e) = system.patch(&patch).map_err(|e| Error::runtime(format!("sensor conflict: {e}"))) {
-                                    return Err(e)?;
-                                } else {
-                                    system.state::<O>()
-                                }
-                            };
-
-                            match state_result {
-                                Ok(new_state) => yield WorkerEvent::StateUpdated(new_state),
-                                Err(e) => {
-                                    return Err(e)?;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            return Err(e)?;
-                        }
-                    }
+                WorkflowEvent::Sensor(path, value) => {
+                    yield WorkerEvent::StateUpdated(state.apply_sensor(path, value?).await?);
                 },
             }
         };
@@ -1550,12 +1388,12 @@ where
         let workflow_status = workflow_handle.await;
 
         match workflow_status {
-            Ok(Ok(InnerWorkflowStatus::Completed)) => {
+            Ok(Ok(ExecutionStatus::Completed)) => {
                 yield WorkerEvent::WorkflowFinished(WorkflowStatus::Success);
             }
             // this is unreachable, since the workflow is only interrupted by
             // dropping the stream, in which case the status will never be evaluated
-            Ok(Ok(InnerWorkflowStatus::Interrupted)) => unreachable!(),
+            Ok(Ok(ExecutionStatus::Interrupted)) => unreachable!(),
             Ok(Err(agg_err)) => {
                 let AggregateError(all) = agg_err;
                 let mut recoverable = Vec::new();
@@ -1610,36 +1448,7 @@ where
                 },
             };
 
-            match result {
-                Ok(value) => {
-                    let patch = Patch(vec![PatchOperation::Replace(ReplaceOperation {
-                        path: path.clone(),
-                        value,
-                    })]);
-
-                    let state_result = {
-                        let mut system = state.system_writer.write().await;
-                        if let Err(e) = system
-                            .patch(&patch)
-                            .map_err(|e| Error::runtime(format!("sensor conflict: {e}")))
-                        {
-                            return Err(e)?;
-                        } else {
-                            system.state::<O>()
-                        }
-                    };
-
-                    match state_result {
-                        Ok(new_state) => yield new_state,
-                        Err(e) => {
-                            return Err(e)?;
-                        }
-                    }
-                }
-                Err(e) => {
-                    return Err(e)?;
-                }
-            }
+            yield state.apply_sensor(path, result?).await?;
         }
     }
 }
@@ -1715,7 +1524,8 @@ mod tests {
             .initial_state(Counters(HashMap::from([
                 ("one".to_string(), 0),
                 ("two".to_string(), 0),
-            ])));
+            ])))
+            .unwrap();
 
         let (state, status) = worker
             .seek_target(Counters(HashMap::from([
