@@ -4,10 +4,11 @@ use std::fmt;
 use super::path::Path;
 use super::{AddOperation, PatchOperation, RemoveOperation, ReplaceOperation, Value};
 
-use crate::serde::{ser::SerializeMap, Serialize, Serializer};
+use serde::Serialize;
 
 /// An operation on the system state
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Serialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
 pub enum Operation {
     Create { path: Path, value: Value },
     Update { path: Path, value: Value },
@@ -20,26 +21,6 @@ pub(crate) enum OperationKind {
     Create,
     Update,
     Delete,
-}
-
-impl Serialize for Operation {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let (op, path, value) = match self {
-            Operation::Create { path, value } => ("create", path, Some(value)),
-            Operation::Update { path, value } => ("update", path, Some(value)),
-            Operation::Delete { path } => ("delete", path, None),
-        };
-        let mut map = serializer.serialize_map(Some(2 + usize::from(value.is_some())))?;
-        map.serialize_entry("op", op)?;
-        map.serialize_entry("path", path)?;
-        if let Some(value) = value {
-            map.serialize_entry("value", value)?;
-        }
-        map.end()
-    }
 }
 
 impl Operation {
@@ -149,5 +130,35 @@ impl OperationMatcher {
 impl fmt::Display for OperationMatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.as_str().fmt(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn it_serializes_operations_with_an_op_tag() {
+        let create = Operation::Create {
+            path: Path::from_static("/a~1b"),
+            value: json!(1),
+        };
+        let delete = Operation::Delete {
+            path: Path::from_static("/a"),
+        };
+
+        assert_eq!(
+            serde_json::to_value(&create).unwrap(),
+            json!({"op": "create", "path": "/a~1b", "value": 1})
+        );
+        assert_eq!(
+            serde_json::to_value(&delete).unwrap(),
+            json!({"op": "delete", "path": "/a"})
+        );
+        assert_eq!(
+            create.to_string(),
+            r#"{"op":"create","path":"/a~1b","value":1}"#
+        );
     }
 }

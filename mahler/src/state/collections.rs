@@ -30,7 +30,8 @@ use super::State;
 ///     items: list!["a".to_string(), "b".to_string()],
 /// };
 /// ```
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct List<T>(Vec<T>);
 
 impl<T> List<T> {
@@ -135,18 +136,6 @@ impl<T: fmt::Debug> fmt::Debug for List<T> {
     }
 }
 
-impl<T: serde::Serialize> serde::Serialize for List<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for List<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::deserialize(deserializer).map(List)
-    }
-}
-
 impl<T: State> State for List<T> {
     type Target = List<T::Target>;
 }
@@ -168,7 +157,8 @@ impl<T: State> State for List<T> {
 ///     tags: set!["tag1".to_string(), "tag2".to_string()],
 /// };
 /// ```
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct Set<T: Ord>(BTreeSet<T>);
 
 impl<T: Ord> Default for Set<T> {
@@ -250,18 +240,6 @@ impl<T: Ord + fmt::Debug> fmt::Debug for Set<T> {
     }
 }
 
-impl<T: serde::Serialize + Ord> serde::Serialize for Set<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de, T: serde::Deserialize<'de> + Ord> serde::Deserialize<'de> for Set<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        BTreeSet::deserialize(deserializer).map(Set)
-    }
-}
-
 impl<T: State + Ord> State for Set<T>
 where
     T::Target: Ord,
@@ -289,7 +267,8 @@ where
 ///     ],
 /// };
 /// ```
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct Map<K: Ord, V>(BTreeMap<K, V>);
 
 impl<K: Ord, V> Default for Map<K, V> {
@@ -391,20 +370,6 @@ impl<K: Ord, V> Index<&K> for Map<K, V> {
 
     fn index(&self, key: &K) -> &Self::Output {
         &self.0[key]
-    }
-}
-
-impl<K: serde::Serialize + Ord, V: serde::Serialize> serde::Serialize for Map<K, V> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de, K: serde::Deserialize<'de> + Ord, V: serde::Deserialize<'de>> serde::Deserialize<'de>
-    for Map<K, V>
-{
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        BTreeMap::deserialize(deserializer).map(Map)
     }
 }
 

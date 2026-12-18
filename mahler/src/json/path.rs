@@ -5,19 +5,11 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use super::Value;
-use crate::serde::{Serialize, Serializer};
+use serde::Serialize;
 
-#[derive(Clone, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize)]
+#[serde(transparent)]
 pub struct Path(PointerBuf);
-
-impl Serialize for Path {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.0.serialize(serializer)
-    }
-}
 
 impl PartialOrd for Path {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
