@@ -248,7 +248,7 @@ dependencies = [
  "jsonptr",
  "mahler-derive",
  "matchit",
- "serde_core",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-stream",

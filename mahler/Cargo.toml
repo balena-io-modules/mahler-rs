@@ -15,7 +15,7 @@ mahler-derive = { path = "../mahler-derive", version = "0", optional = true }
 
 async-trait.workspace = true
 futures.workspace = true
-serde_core.workspace = true
+serde.workspace = true
 json-patch.workspace = true
 jsonptr.workspace = true
 matchit.workspace = true
@@ -32,7 +32,6 @@ derive = ["dep:mahler-derive"]
 [dev-dependencies]
 dedent = "0.1.1"
 pretty_assertions = "1.4.1"
-serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = [
