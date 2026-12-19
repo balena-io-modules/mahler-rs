@@ -6,7 +6,6 @@ use crate::runtime::{Context, FromContext};
 use crate::serde::de::DeserializeOwned;
 
 mod de;
-mod error;
 
 #[derive(Debug)]
 /// Extracts arguments from the Task path and parses them using
