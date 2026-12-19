@@ -45,7 +45,7 @@ pub struct Domain {
     jobs: Routes<Job>,
     exceptions: Routes<Exception>,
     // The index stores the reverse relation of task id to a route
-    index: HashMap<TaskId, String>,
+    index: HashMap<TaskId, &'static str>,
 }
 
 impl Domain {
@@ -69,7 +69,7 @@ impl Domain {
         self.jobs.insert(route, job);
 
         // Only allow one assignment of a job to a route
-        if let Some(oldroute) = self.index.insert(task_id, String::from(route)) {
+        if let Some(oldroute) = self.index.insert(task_id, route) {
             if oldroute != route {
                 panic!(
                     "cannot assign '{task_id}' to route '{route}', a previous assignment exists to '{oldroute}'"
@@ -105,7 +105,7 @@ impl Domain {
         let mut path = String::with_capacity(route.len());
         let mut used: Vec<&str> = Vec::new();
         let mut missing: Vec<&str> = Vec::new();
-        let mut rest = route.as_str();
+        let mut rest = *route;
         while let Some(c) = rest.chars().next() {
             if rest.starts_with("{{") || rest.starts_with("}}") {
                 path.push(c);

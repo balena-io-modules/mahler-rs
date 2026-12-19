@@ -64,6 +64,18 @@ impl System {
         Ok(S::deserialize(&self.state)?)
     }
 
+    /// Return the system state as seen through the type `S`
+    ///
+    /// The state is deserialized into `S` and serialized back, which drops any
+    /// fields that `S` does not include (e.g. the internal fields of a state
+    /// [target](`crate::state::State::Target`))
+    pub(crate) fn state_as<S>(&self) -> Result<Value>
+    where
+        S: Serialize + DeserializeOwned,
+    {
+        Ok(serde_json::to_value(self.state::<S>()?)?)
+    }
+
     /// Apply a JSON patch to the inner system state
     pub fn patch(&mut self, changes: &[crate::json::PatchOperation]) -> Result<()> {
         json_patch::patch(&mut self.state, changes).map_err(crate::error::Error::internal)

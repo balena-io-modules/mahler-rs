@@ -133,11 +133,6 @@ impl Task {
         matches!(self.kind, Kind::Method { .. })
     }
 
-    /// Get the internal path that the task applies to
-    pub(crate) fn path(&self) -> &Path {
-        &self.context.path
-    }
-
     pub(crate) fn context(&self) -> &Context {
         &self.context
     }

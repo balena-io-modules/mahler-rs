@@ -2,6 +2,7 @@
 
 use std::borrow::Borrow;
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -735,9 +736,8 @@ impl<O> Worker<O, Uninitialized> {
         system.set_resources(resources);
 
         // Generate unique worker ID
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        let worker_id = RandomState::new().build_hasher().finish();
+        static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(0);
+        let worker_id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Worker::from_inner(Ready {
             domain,
@@ -773,14 +773,10 @@ impl<O: State> Worker<O, Ready> {
         let Ready { system, .. } = &self.inner;
 
         // the distance is calculated between target state types
-        let ini = system
-            .state::<O::Target>()
-            .and_then(|s| serde_json::to_value(s).map_err(Error::from))?;
+        let ini = system.state_as::<O::Target>()?;
         let tgt = serde_json::to_value(tgt)?;
 
-        let Patch(changes) = json_patch::diff(&ini, &tgt);
-
-        Ok(changes.into_iter().map(Operation::from).collect())
+        Ok(planner::Distance::new(&ini, &tgt, std::iter::empty()).required)
     }
 
     /// Monitor the state of the system via sensors
@@ -829,11 +825,12 @@ impl<O: State> Worker<O, Ready> {
     where
         T: Borrow<O::Target>,
     {
-        Ok(self.plan(tgt.borrow())?.map(|(workflow, _)| workflow))
+        let tgt = Arc::new(serde_json::to_value(tgt.borrow())?);
+        Ok(self.plan(&tgt)?.map(|(workflow, _)| workflow))
     }
 
     /// Find a plan to reach the target, returning the workflow and the expected final state
-    fn plan(&self, tgt: &O::Target) -> Result<Option<(Workflow, System)>> {
+    fn plan(&self, tgt: &Arc<Value>) -> Result<Option<(Workflow, System)>> {
         let Ready {
             domain,
             system,
@@ -881,14 +878,14 @@ impl<O: State> Worker<O, Ready> {
     where
         T: Borrow<O::Target>,
     {
-        let tgt = tgt.borrow();
-        let Some((mut workflow, mut system)) = self.plan(tgt)? else {
+        let tgt = Arc::new(serde_json::to_value(tgt.borrow())?);
+        let Some((mut workflow, mut system)) = self.plan(&tgt)? else {
             return Ok(None);
         };
 
         // hooks are planned against the simulated post-workflow state and
         // appended at the end of the plan
-        let hooks = self.find_hooks(&mut system, tgt)?;
+        let hooks = self.find_hooks(&mut system, &tgt)?;
         workflow.concat(hooks);
 
         Ok(Some(workflow))
@@ -900,28 +897,17 @@ impl<O: State> Worker<O, Ready> {
     /// changes of every planned hook. Hooks whose condition is not met are skipped.
     ///
     /// The returned workflow may be empty if no hook conditions are pending.
-    fn find_hooks(&self, system: &mut System, tgt: &O::Target) -> Result<Workflow> {
-        let tgt = Arc::new(serde_json::to_value(tgt).map_err(Error::from)?);
+    fn find_hooks(&self, system: &mut System, tgt: &Arc<Value>) -> Result<Workflow> {
+        let Ready { domain, hooks, .. } = &self.inner;
 
-        let Ready {
-            domain,
-            hooks,
-            worker_id,
-            ..
-        } = &self.inner;
-
-        let mut workflow = Workflow {
-            worker_id: *worker_id,
-            ..Default::default()
-        };
-
+        let mut workflow = Workflow::default();
         for hook_id in hooks {
             let job = domain
                 .find_job("", *hook_id)
                 .ok_or(Error::internal("hook job not found in worker domain"))?;
 
             let task = job.new_task(Context {
-                target: Arc::clone(&tgt),
+                target: Arc::clone(tgt),
                 ..Context::new().with_path("")
             });
 
@@ -1132,11 +1118,7 @@ impl<O: State> Worker<O, Ready> {
 
         // there is no global target when running a single task, so the current state
         // is used instead
-        task.context_mut().target = Arc::new(
-            system
-                .state::<O::Target>()
-                .and_then(|s| serde_json::to_value(s).map_err(Error::from))?,
-        );
+        task.context_mut().target = Arc::new(system.state_as::<O::Target>()?);
 
         // look for a workflow for the task, the simulated state is discarded
         let mut workflow = match planner::find_workflow_for_task(task, domain, system) {

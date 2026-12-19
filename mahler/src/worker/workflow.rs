@@ -217,18 +217,13 @@ impl Workflow {
 
     /// Return the list of skipped operations during planning
     /// due to matching exceptions
-    pub fn exceptions(&self) -> Vec<&Ignored> {
-        self.ignored.iter().collect()
+    pub fn exceptions(&self) -> &[Ignored] {
+        &self.ignored
     }
 
     /// Return `true` if the Workflow's internal graph has no elements
     pub fn is_empty(&self) -> bool {
         self.dag.is_empty()
-    }
-
-    /// Get the worker ID that created this workflow
-    pub fn worker_id(&self) -> u64 {
-        self.worker_id
     }
 
     /// Append the tasks of another workflow to the end of this one

@@ -17,7 +17,7 @@ use crate::task::Task;
 
 use super::domain::Domain;
 use super::workflow::{Ignored, WorkUnit, Workflow};
-use distance::Distance;
+pub(super) use distance::Distance;
 use path_utils::{
     domains_are_conflicting, longest_common_prefix, select_non_conflicting_prefer_prefixes,
 };
@@ -83,13 +83,14 @@ fn build_candidates(
             // Look for jobs matching the operation
             for job in jobs.filter(|j| j.operation().matches_kind(kind)) {
                 let task = job.new_task(context.clone());
+                let is_method = task.is_method();
 
                 // Try applying this task to the current state
-                match try_task_into_workflow(&task, db, cur_state) {
+                match try_task_into_workflow(task, db, cur_state) {
                     Ok(plan) if !plan.changes.is_empty() => candidates.push(Candidate {
                         plan,
-                        path: task.path().clone(),
-                        is_method: task.is_method(),
+                        path: path.clone(),
+                        is_method,
                         operation: job.operation().clone(),
                     }),
                     // Skip the task if its condition is not met or it makes no changes
@@ -115,13 +116,11 @@ fn build_candidates(
 pub fn find_workflow_to_target<T>(
     db: &Domain,
     system: &System,
-    tgt: &T::Target,
+    tgt: &Arc<Value>,
 ) -> Result<Option<(Workflow, System)>>
 where
     T: State,
 {
-    let tgt = &Arc::new(serde_json::to_value(tgt)?);
-
     trace!(initial=%system, target=%tgt, "searching for workflow");
 
     let find_workflow_span = Span::current();
@@ -150,9 +149,7 @@ where
         }
 
         // Normalize state: deserialize into the target type and re-serialize to remove internal fields
-        let cur = cur_state
-            .state::<T::Target>()
-            .and_then(|s| serde_json::to_value(s).map_err(Error::from))?;
+        let cur = cur_state.state_as::<T::Target>()?;
 
         // Compute the difference between current and target state
         let distance = Distance::new(&cur, tgt, path_exceptions.iter().map(|(p, _)| p));
@@ -248,7 +245,7 @@ pub fn find_workflow_for_task(mut task: Task, db: &Domain, system: &System) -> R
     // Set the correct path for the task
     let task = task.with_path(path);
 
-    let PartialPlan { dag, .. } = try_task_into_workflow(&task, db, system)?;
+    let PartialPlan { dag, .. } = try_task_into_workflow(task, db, system)?;
 
     Ok(Workflow::new(dag))
 }
@@ -268,28 +265,32 @@ struct PartialPlan {
 /// For primitive tasks, the workflow will just contain a single node, however
 /// for composite tasks, the workflow will create a Dag with concurrent branches
 /// depending on the operational domain of each sub-task.
-fn try_task_into_workflow(task: &Task, db: &Domain, cur_state: &System) -> Result<PartialPlan> {
+fn try_task_into_workflow(task: Task, db: &Domain, cur_state: &System) -> Result<PartialPlan> {
     if !task.is_method() {
         // Simulate the task and get the list of changes
         let Patch(changes) = task.dry_run(cur_state)?;
+        let domain = BTreeSet::from([task.domain()]);
 
         // Create a single node workflow, including a copy of the
         // changes for validation during runtime
         return Ok(PartialPlan {
-            dag: Dag::from(WorkUnit::new(task.clone(), changes.clone())),
+            dag: Dag::from(WorkUnit::new(task, changes.clone())),
             changes,
-            domain: BTreeSet::from([task.domain()]),
+            domain,
         });
     }
+
+    // expand before copying the state, as expansion fails when the method condition is not met
+    let children = expand_method_tasks(&task, db, cur_state)?;
 
     let mut plan_branches = Vec::new();
     let mut domain = BTreeSet::new();
     let mut changes = Vec::new();
     let mut cur_state = cur_state.clone();
 
-    for child in expand_method_tasks(task, db, &cur_state)? {
+    for child in children {
         // Run the task as if it was a sequential plan
-        let child_plan = try_task_into_workflow(&child, db, &cur_state)?;
+        let child_plan = try_task_into_workflow(child, db, &cur_state)?;
 
         // If the task domain conflicts with the cumulative domain from the
         // branches, join the existing branches before continuing
