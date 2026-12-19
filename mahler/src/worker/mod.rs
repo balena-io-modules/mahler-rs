@@ -1024,30 +1024,12 @@ impl<O: State> Worker<O, Ready> {
         }
 
         let now = Instant::now();
-        let workflow = match self.find_workflow(&tgt)? {
-            Some(w) => w,
-            None => {
-                warn!(time = ?now.elapsed(), "workflow not found");
-                return Ok((state, SeekStatus::NotFound));
-            }
+        let Some(workflow) = self.find_workflow(&tgt)? else {
+            warn!(time = ?now.elapsed(), "workflow not found");
+            return Ok((state, SeekStatus::NotFound));
         };
 
-        if workflow.is_empty() {
-            debug!("nothing to do");
-            return Ok((state, SeekStatus::Success));
-        }
-        info!(time = ?now.elapsed(), "workflow found");
-
-        if tracing::enabled!(tracing::Level::WARN) && !workflow.exceptions().is_empty() {
-            warn!("the following operations were ignored during planning");
-            for ignored in workflow.exceptions() {
-                warn!("{}", ignored.operation);
-                if let Some(reason) = ignored.reason.as_ref() {
-                    warn!("    reason: {reason}");
-                }
-            }
-        }
-        let (state, status) = self.execute(workflow, state).await?;
+        let (state, status) = self.execute(workflow, state, now).await?;
         Ok((state, status.into()))
     }
 
@@ -1121,33 +1103,42 @@ impl<O: State> Worker<O, Ready> {
         task.context_mut().target = Arc::new(system.state_as::<O::Target>()?);
 
         // look for a workflow for the task, the simulated state is discarded
-        let mut workflow = match planner::find_workflow_for_task(task, domain, system) {
-            Ok(w) => w,
-            Err(e) => {
-                warn!(time = ?now.elapsed(), "workflow not found");
-                return Err(e);
-            }
-        };
-
-        // set the worker id
+        let mut workflow = planner::find_workflow_for_task(task, domain, system)
+            .inspect_err(|_| warn!(time = ?now.elapsed(), "workflow not found"))?;
         workflow.worker_id = *worker_id;
 
-        if workflow.is_empty() {
-            debug!("nothing to do");
-            return Ok((state, WorkflowStatus::Success));
-        }
-        info!(time = ?now.elapsed(), "workflow found");
-
-        self.execute(workflow, state).await
+        self.execute(workflow, state, now).await
     }
 
     /// Run a workflow to completion, returning the final state and status
     ///
     /// `state` is returned as is if the workflow does not update it
-    async fn execute(self, workflow: Workflow, mut state: O) -> Result<(O, WorkflowStatus)>
+    /// Execute a workflow found after searching since `search_start`
+    async fn execute(
+        self,
+        workflow: Workflow,
+        mut state: O,
+        search_start: Instant,
+    ) -> Result<(O, WorkflowStatus)>
     where
         O: State + DeserializeOwned + Send + Unpin + 'static,
     {
+        if workflow.is_empty() {
+            debug!("nothing to do");
+            return Ok((state, WorkflowStatus::Success));
+        }
+        info!(time = ?search_start.elapsed(), "workflow found");
+
+        if !workflow.exceptions().is_empty() {
+            warn!("the following operations were ignored during planning");
+            for ignored in workflow.exceptions() {
+                warn!("{}", ignored.operation);
+                if let Some(reason) = ignored.reason.as_ref() {
+                    warn!("    reason: {reason}");
+                }
+            }
+        }
+
         if tracing::enabled!(tracing::Level::DEBUG) {
             debug!("will execute the following tasks:");
             for line in workflow.to_string().lines() {
