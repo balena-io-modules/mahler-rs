@@ -663,6 +663,56 @@ async fn test_stream_continues_reporting_sensors_after_workflow_completes() {
 }
 
 #[tokio::test]
+async fn test_sensor_writes_do_not_create_subscriptions() {
+    init();
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
+    struct Room {
+        // the path does not exist until the sensor writes it
+        #[serde(skip_serializing_if = "Option::is_none")]
+        temperature: Option<i32>,
+    }
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
+    struct Home {
+        room: Room,
+    }
+
+    impl State for Home {
+        type Target = Self;
+    }
+
+    // the builder for the nested sensor fails because the
+    // temperature is not a string
+    fn failing_sensor(_: View<String>) -> impl Stream<Item = i32> {
+        tokio_stream::empty()
+    }
+
+    let worker: Worker<Home, _> = Worker::new()
+        .sensor("/room", || {
+            tokio_stream::iter([Room {
+                temperature: Some(25),
+            }])
+        })
+        .sensor("/room/temperature", failing_sensor)
+        .initial_state(Home {
+            room: Room { temperature: None },
+        })
+        .unwrap();
+
+    let updates: Vec<_> = worker.listen().collect().await;
+
+    assert_eq!(
+        updates.into_iter().collect::<Result<Vec<_>>>().unwrap(),
+        vec![Home {
+            room: Room {
+                temperature: Some(25)
+            }
+        }]
+    );
+}
+
+#[tokio::test]
 async fn test_workflow_interrupted_when_stream_dropped() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 

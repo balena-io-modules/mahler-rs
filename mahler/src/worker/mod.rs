@@ -1188,10 +1188,12 @@ impl StreamState {
     fn new(system: System, sensor_router: SensorRouter) -> Result<Self> {
         // Create initial sensor subscriptions
         let mut sensor_streams = StreamMap::new();
-        let mut all_paths = Vec::new();
-        Self::collect_paths(system.inner_state(), Pointer::root(), &mut all_paths);
-        for path in all_paths {
-            Self::try_subscribe(&system, &path, &sensor_router, &mut sensor_streams)?;
+        if !sensor_router.is_empty() {
+            let mut all_paths = Vec::new();
+            Self::collect_paths(system.inner_state(), Pointer::root(), &mut all_paths);
+            for path in all_paths {
+                Self::try_subscribe(&system, &path, &sensor_router, &mut sensor_streams)?;
+            }
         }
 
         Ok(Self {
@@ -1232,19 +1234,14 @@ impl StreamState {
         Ok(())
     }
 
-    /// Apply a patch to the system, update the sensor subscriptions and return the new state
-    ///
-    /// `on_conflict` maps the error returned if the patch cannot be applied
-    async fn apply<O: DeserializeOwned>(
-        &mut self,
+    /// Remove the sensor subscriptions for deleted paths and create subscriptions
+    /// for paths affected by the patch
+    fn update_subscriptions(
+        system: &System,
         patch: &Patch,
-        on_conflict: impl FnOnce(Error) -> Error,
-    ) -> Result<O> {
-        let mut system = self.system.write().await;
-        system.patch(patch).map_err(on_conflict)?;
-
-        // Remove subscriptions for deleted paths
-        let sensor_streams = &mut self.sensor_streams;
+        sensor_router: &SensorRouter,
+        sensor_streams: &mut StreamMap<PointerBuf, SensorStream>,
+    ) -> Result<()> {
         let removed: Vec<PointerBuf> = sensor_streams
             .keys()
             .filter(|path| path.resolve(system.inner_state()).is_err())
@@ -1255,7 +1252,6 @@ impl StreamState {
             trace!(path = %path, "sensor subscription removed");
         }
 
-        // Create subscriptions for paths affected by the patch
         for patch_op in patch.iter() {
             // removed paths were handled by the previous step
             if matches!(patch_op, PatchOperation::Remove { .. }) {
@@ -1266,15 +1262,37 @@ impl StreamState {
                 let mut new_paths = vec![change_path.to_buf()];
                 Self::collect_paths(value, change_path, &mut new_paths);
                 for path in new_paths {
-                    Self::try_subscribe(&system, &path, &self.sensor_router, sensor_streams)?;
+                    Self::try_subscribe(system, &path, sensor_router, sensor_streams)?;
                 }
             }
+        }
+
+        Ok(())
+    }
+
+    /// Apply a workflow patch to the system, update the sensor subscriptions and return the
+    /// new state
+    async fn apply<O: DeserializeOwned>(&mut self, patch: &Patch) -> Result<O> {
+        let mut system = self.system.write().await;
+        system.patch(patch)?;
+
+        // running tasks may read the new state while subscriptions are updated
+        let system = system.downgrade();
+        if !self.sensor_router.is_empty() {
+            Self::update_subscriptions(
+                &system,
+                patch,
+                &self.sensor_router,
+                &mut self.sensor_streams,
+            )?;
         }
 
         system.state::<O>()
     }
 
     /// Write a sensor value to the system and return the new state
+    ///
+    /// Sensor writes do not change the sensor subscriptions, only workflow patches do
     async fn apply_sensor<O: DeserializeOwned>(
         &mut self,
         path: PointerBuf,
@@ -1284,10 +1302,13 @@ impl StreamState {
             path,
             value,
         })]);
+        let mut system = self.system.write().await;
         // a failure to patch the state here probably means there is a conflict
         // between sensors (i.e. two sensors writing to the same path)
-        self.apply(&patch, |e| Error::runtime(format!("sensor conflict: {e}")))
-            .await
+        system
+            .patch(&patch)
+            .map_err(|e| Error::runtime(format!("sensor conflict: {e}")))?;
+        system.state::<O>()
     }
 }
 
@@ -1344,7 +1365,7 @@ where
                 WorkflowEvent::Patch(mut msg) => {
                     let patch = std::mem::take(&mut msg.data);
                     trace!(received=%patch);
-                    let new_state = state.apply(&patch, |e| e).await;
+                    let new_state = state.apply(&patch).await;
 
                     // allow the workflow to resume once the patch is applied
                     msg.ack();

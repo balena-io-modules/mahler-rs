@@ -146,7 +146,7 @@ type SensorBuilderRef = Arc<dyn Fn(&System, &Context) -> Result<SensorStream> + 
 /// Sensors are created using the [`sensor`] function and registered with a Worker.
 #[derive(Clone)]
 pub(crate) struct Sensor {
-    pub id: Id,
+    id: Id,
     builder: SensorBuilderRef,
 }
 
@@ -174,42 +174,42 @@ impl fmt::Debug for Sensor {
     }
 }
 
-impl PartialEq for Sensor {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-    }
-}
-
-impl Eq for Sensor {}
-
 /// Registry of sensors mapped to routes
 #[derive(Default, Debug, Clone)]
-pub(crate) struct SensorRouter(Router<Sensor>);
+pub(crate) struct SensorRouter {
+    router: Router<Sensor>,
+    // the router does not keep count of its routes
+    len: usize,
+}
 
 impl SensorRouter {
     /// Create a new empty sensor registry
     pub fn new() -> Self {
-        Self(Router::new())
+        Self::default()
     }
 
-    /// Add a sensor to the registry
+    /// Add a sensor to the registry, replacing any sensor already assigned to the route
     ///
     /// # Panics
     ///
     /// This function will panic if the route is not a valid path
-    pub fn insert(&mut self, route: &'static str, sensor: Sensor) -> Option<Sensor> {
-        // remove the route if it already exists
-        let old_sensor = self.0.remove(route);
+    pub fn insert(&mut self, route: &'static str, sensor: Sensor) {
+        if self.router.remove(route).is_none() {
+            self.len += 1;
+        }
+        self.router
+            .insert(route, sensor)
+            .expect("route should be valid");
+    }
 
-        // (re)insert the queue to the router
-        self.0.insert(route, sensor).expect("route should be valid");
-
-        old_sensor
+    /// Return true if no sensors are registered
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     /// Find a sensor matching the given route
     pub fn at(&self, path: &str) -> Option<(PathArgs, &Sensor)> {
-        self.0
+        self.router
             .at(path)
             .map(|matched| (PathArgs::from(matched.params), matched.value))
             .ok()
