@@ -128,61 +128,6 @@ fn validate_enum_variants(data_enum: &syn::DataEnum) -> Result<()> {
     Ok(())
 }
 
-/// Process named fields to generate target field definitions
-fn process_named_fields(
-    fields: &Punctuated<Field, Token![,]>,
-) -> Result<Vec<proc_macro2::TokenStream>> {
-    let mut target_fields = Vec::new();
-
-    for field in fields {
-        let field_name = field.ident.as_ref().expect("named field has ident");
-        let field_type = &field.ty;
-        let field_vis = &field.vis;
-
-        let attrs = parse_mahler_field_attrs(&field.attrs)?;
-
-        if !attrs.internal {
-            let target_attrs = filter_field_attributes(&field.attrs);
-
-            target_fields.push(quote! {
-                #(#target_attrs)*
-                #field_vis #field_name: <#field_type as ::mahler::state::State>::Target
-            });
-        }
-    }
-
-    Ok(target_fields)
-}
-
-/// Process unnamed fields to generate target field definitions
-fn process_unnamed_fields(
-    fields: &Punctuated<Field, Token![,]>,
-) -> Result<Vec<proc_macro2::TokenStream>> {
-    let mut target_fields = Vec::new();
-
-    for field in fields.iter() {
-        let field_type = &field.ty;
-
-        let attrs = parse_mahler_field_attrs(&field.attrs)?;
-
-        if attrs.internal {
-            return Err(Error::new_spanned(
-                field,
-                "#[mahler(internal)] is only supported on named struct fields, not tuple struct fields",
-            ));
-        }
-
-        let target_attrs = filter_field_attributes(&field.attrs);
-
-        target_fields.push(quote! {
-            #(#target_attrs)*
-            <#field_type as ::mahler::state::State>::Target
-        });
-    }
-
-    Ok(target_fields)
-}
-
 /// Check if a type is Option<T>
 fn is_option_type(ty: &syn::Type) -> bool {
     last_type_ident(ty).is_some_and(|ident| ident == "Option")
@@ -204,15 +149,14 @@ fn last_type_ident(ty: &syn::Type) -> Option<&Ident> {
 ///
 /// `Option` fields are skipped when `None` and default to `None` when missing. Collections
 /// and fields marked `#[mahler(default)]` use their default value when missing.
-fn serde_field_attrs(field: &Field) -> Result<proc_macro2::TokenStream> {
-    let attrs = parse_mahler_field_attrs(&field.attrs)?;
-    Ok(if is_option_type(&field.ty) {
+fn serde_field_attrs(field: &Field, attrs: &MahlerFieldAttrs) -> proc_macro2::TokenStream {
+    if is_option_type(&field.ty) {
         quote! { #[serde(default, skip_serializing_if = "::core::option::Option::is_none")] }
     } else if is_collection_type(&field.ty) || attrs.default {
         quote! { #[serde(default)] }
     } else {
         quote! {}
-    })
+    }
 }
 
 /// Implement `Serialize` and `Deserialize` for the input type
@@ -302,18 +246,40 @@ fn expand_state_derive(input: DeriveInput) -> Result<TokenStream> {
         }
     };
 
+    // Unit structs and enums have no internal fields, so they are their own target
+    let self_target = |kind: &str, remote: proc_macro2::TokenStream| {
+        if has_extra_derives {
+            return Err(Error::new_spanned(
+                struct_name,
+                format!("#[mahler(derive(...))] cannot be used on {kind}. Add the derives directly to the parent type instead."),
+            ));
+        }
+        let serde_impls = serde_impls(&input, remote, quote! {});
+        let target = state_impl(quote! { Self });
+        Ok(quote! {
+            #serde_impls
+            #visibility type #target_name #generics = #struct_name #ty_generics #where_clause;
+            #target
+        })
+    };
+
     let expanded = match &input.data {
         Data::Struct(data_struct) => match &data_struct.fields {
             Fields::Named(fields) => {
-                let target_fields = process_named_fields(&fields.named)?;
                 let mut remote_fields = Vec::new();
-                let mut target_attrs = Vec::new();
+                let mut target_fields = Vec::new();
                 for field in &fields.named {
-                    let attrs = serde_field_attrs(field)?;
-                    let (name, ty) = (&field.ident, &field.ty);
-                    remote_fields.push(quote! { #attrs #name: #ty });
-                    if !parse_mahler_field_attrs(&field.attrs)?.internal {
-                        target_attrs.push(attrs);
+                    let mahler_attrs = parse_mahler_field_attrs(&field.attrs)?;
+                    let serde_attrs = serde_field_attrs(field, &mahler_attrs);
+                    let (vis, name, ty) = (&field.vis, &field.ident, &field.ty);
+                    remote_fields.push(quote! { #serde_attrs #name: #ty });
+                    if !mahler_attrs.internal {
+                        let attrs = filter_field_attributes(&field.attrs);
+                        target_fields.push(quote! {
+                            #serde_attrs
+                            #(#attrs)*
+                            #vis #name: <#ty as ::mahler::state::State>::Target
+                        });
                     }
                 }
                 let serde_impls = serde_impls(
@@ -329,7 +295,7 @@ fn expand_state_derive(input: DeriveInput) -> Result<TokenStream> {
                     #derives
                     #(#struct_attrs)*
                     #visibility struct #target_name #generics #where_clause {
-                        #(#target_attrs #target_fields,)*
+                        #(#target_fields,)*
                     }
 
                     #target
@@ -337,15 +303,23 @@ fn expand_state_derive(input: DeriveInput) -> Result<TokenStream> {
             }
             Fields::Unnamed(fields) => {
                 // Only allow single-field tuple structs (newtypes)
-                if fields.unnamed.len() != 1 {
+                let Some(field) = fields.unnamed.first().filter(|_| fields.unnamed.len() == 1)
+                else {
                     return Err(Error::new_spanned(
                         struct_name,
                         "State can only be derived for tuple structs with exactly one field (newtypes). Multi-field tuple structs are not supported.",
                     ));
+                };
+
+                if parse_mahler_field_attrs(&field.attrs)?.internal {
+                    return Err(Error::new_spanned(
+                        field,
+                        "#[mahler(internal)] is only supported on named struct fields, not tuple struct fields",
+                    ));
                 }
 
-                let target_fields = process_unnamed_fields(&fields.unnamed)?;
-                let field_type = &fields.unnamed[0].ty;
+                let field_type = &field.ty;
+                let field_attrs = filter_field_attributes(&field.attrs);
                 let serde_impls = serde_impls(
                     &input,
                     quote! { struct __Remote #generics (#field_type) #where_clause; },
@@ -359,52 +333,19 @@ fn expand_state_derive(input: DeriveInput) -> Result<TokenStream> {
                     #derives
                     #[serde(transparent)]
                     #(#struct_attrs)*
-                    #visibility struct #target_name #generics (#(#target_fields,)*) #where_clause;
+                    #visibility struct #target_name #generics (
+                        #(#field_attrs)* <#field_type as ::mahler::state::State>::Target
+                    ) #where_clause;
 
                     #target
                 }
             }
-            Fields::Unit => {
-                if has_extra_derives {
-                    return Err(Error::new_spanned(
-                        struct_name,
-                        "#[mahler(derive(...))] cannot be used on unit structs. Add the derives directly to the parent type instead.",
-                    ));
-                }
-
-                let serde_impls = serde_impls(&input, quote! { struct __Remote; }, quote! {});
-                let target = state_impl(quote! { Self });
-
-                quote! {
-                    #serde_impls
-                    #visibility type #target_name #generics = #struct_name #ty_generics #where_clause;
-                    #target
-                }
-            }
+            Fields::Unit => self_target("unit structs", quote! { struct __Remote; })?,
         },
         Data::Enum(data_enum) => {
             validate_enum_variants(data_enum)?;
-
-            if has_extra_derives {
-                return Err(Error::new_spanned(
-                    struct_name,
-                    "#[mahler(derive(...))] cannot be used on enums. Add the derives directly to the parent type instead.",
-                ));
-            }
-
             let variants = data_enum.variants.iter().map(|v| &v.ident);
-            let serde_impls = serde_impls(
-                &input,
-                quote! { enum __Remote { #(#variants,)* } },
-                quote! {},
-            );
-            let target = state_impl(quote! { Self });
-
-            quote! {
-                #serde_impls
-                #visibility type #target_name #generics = #struct_name #ty_generics #where_clause;
-                #target
-            }
+            self_target("enums", quote! { enum __Remote { #(#variants,)* } })?
         }
         Data::Union(_) => {
             return Err(Error::new_spanned(
