@@ -34,13 +34,13 @@ impl Context {
 
     /// Return a new context with the provided path
     pub fn with_path(self, path: impl AsRef<str>) -> Self {
-        let path = Path::new(
-            PointerBuf::parse(path.as_ref())
-                // this is a bug if it happens
-                .expect("invalid JSON Pointer path")
-                .as_ptr(),
-        );
-        Self { path, ..self }
+        let path = PointerBuf::parse(path.as_ref())
+            // this is a bug if it happens
+            .expect("invalid JSON Pointer path");
+        Self {
+            path: path.into(),
+            ..self
+        }
     }
 
     /// Return a new context including the key, value pair as an argument

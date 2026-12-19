@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tracing::warn;
 
-use crate::description::Description;
+use crate::description::{DescribeFn, Description};
 use crate::error::Error;
 use crate::json::{Patch, Path};
 use crate::result::Result;
@@ -38,7 +38,6 @@ type ActionOutput = Pin<Box<dyn Future<Output = Result<Patch>> + Send>>;
 type DryRun = Arc<dyn Fn(&System, &Context) -> Result<Patch> + Send + Sync>;
 type Run = Arc<dyn Fn(&System, &Context) -> ActionOutput + Send + Sync>;
 type Expand = Arc<dyn Fn(&System, &Context) -> Result<Vec<Task>> + Send + Sync>;
-type Describe = Arc<dyn Fn(&Context) -> Result<String> + Send + Sync>;
 
 #[derive(Clone)]
 enum Kind {
@@ -61,7 +60,7 @@ enum Kind {
 pub struct Task {
     id: Id,
     context: Context,
-    describe: Describe,
+    describe: DescribeFn,
     kind: Kind,
 }
 

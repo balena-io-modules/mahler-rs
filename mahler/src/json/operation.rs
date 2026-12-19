@@ -53,16 +53,16 @@ impl From<PatchOperation> for Operation {
     fn from(op: PatchOperation) -> Self {
         match op {
             PatchOperation::Add(AddOperation { path, value }) => Operation::Create {
-                path: Path::new(&path),
+                path: path.into(),
                 value,
             },
             PatchOperation::Replace(ReplaceOperation { path, value }) => Operation::Update {
-                path: Path::new(&path),
+                path: path.into(),
                 value,
             },
-            PatchOperation::Remove(RemoveOperation { path }) => Operation::Delete {
-                path: Path::new(&path),
-            },
+            PatchOperation::Remove(RemoveOperation { path }) => {
+                Operation::Delete { path: path.into() }
+            }
             // move/copy/test are never returned by json_patch::diff
             _ => unreachable!("unsupported operation {op}"),
         }

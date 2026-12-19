@@ -1,5 +1,10 @@
+use std::sync::Arc;
+
 use crate::error::Error;
 use crate::runtime::{CallWithContext, Context};
+
+/// A type-erased [`Description`]
+pub(crate) type DescribeFn = Arc<dyn Fn(&Context) -> Result<String, Error> + Send + Sync>;
 
 /// Trait for functions that can be used to describe a task
 ///

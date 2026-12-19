@@ -68,6 +68,12 @@ impl From<Path> for String {
     }
 }
 
+impl From<PointerBuf> for Path {
+    fn from(pointer: PointerBuf) -> Self {
+        Path(pointer)
+    }
+}
+
 impl From<Path> for PointerBuf {
     fn from(path: Path) -> Self {
         path.0

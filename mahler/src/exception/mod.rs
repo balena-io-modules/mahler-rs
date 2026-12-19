@@ -54,6 +54,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::description::DescribeFn;
 pub use crate::description::Description;
 use crate::json::OperationMatcher;
 use crate::result::Result;
@@ -64,7 +65,6 @@ mod handler;
 pub use handler::*;
 
 type ExceptionFn = Arc<dyn Fn(&System, &Context) -> Result<bool> + Send + Sync>;
-type DescriptionFn = Arc<dyn Fn(&Context) -> Result<String> + Send + Sync>;
 
 /// An atomic task
 #[derive(Clone)]
@@ -72,7 +72,7 @@ pub struct Exception {
     id: Id,
     operation: OperationMatcher,
     exception: ExceptionFn,
-    description: Option<DescriptionFn>,
+    description: Option<DescribeFn>,
 }
 
 impl Exception {
@@ -114,7 +114,7 @@ impl Exception {
     where
         D: Description<T>,
     {
-        let description: DescriptionFn = Arc::new(move |ctx| description.call(ctx));
+        let description: DescribeFn = Arc::new(move |ctx| description.call(ctx));
         self.description = Some(description);
         self
     }

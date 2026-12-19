@@ -109,18 +109,18 @@ impl<T> View<T> {
         }
     }
 
-    fn create_patch(&self, after: &Value) -> Patch {
+    fn create_patch(&self, after: Value) -> Patch {
         let path = self.path.as_ref();
         match (&self.initial, after) {
             (Value::Null, Value::Null) => Patch(vec![]),
-            (Value::Null, after) => Patch(vec![PatchOperation::Add(AddOperation {
+            (Value::Null, value) => Patch(vec![PatchOperation::Add(AddOperation {
                 path: path.to_buf(),
-                value: after.clone(),
+                value,
             })]),
             (_, Value::Null) => Patch(vec![PatchOperation::Remove(RemoveOperation {
                 path: path.to_buf(),
             })]),
-            (before, after) => prepend_path(path, diff(before, after)),
+            (before, after) => prepend_path(path, diff(before, &after)),
         }
     }
 
@@ -135,7 +135,7 @@ impl<T> View<T> {
         }
 
         let after = serde_json::to_value(&self.state)?;
-        let changes = self.create_patch(&after);
+        let changes = self.create_patch(after.clone());
         let checkpoint = commit.then(|| after.clone());
 
         // Send the changes and wait for acknowledgement
@@ -318,9 +318,7 @@ impl<T: Serialize> IntoResult<Patch> for View<T> {
     fn into_result(self) -> Result<Patch> {
         // An error here should be rare
         let after = serde_json::to_value(&self.state).map_err(Error::internal)?;
-        let patch = self.create_patch(&after);
-
-        Ok(patch)
+        Ok(self.create_patch(after))
     }
 }
 
