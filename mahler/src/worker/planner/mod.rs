@@ -58,7 +58,7 @@ fn build_candidates(
                 path: path.clone(),
                 args,
                 target: Arc::clone(tgt),
-                target_override: None,
+                ..Context::default()
             };
 
             // if there are any exceptions that apply to the context, add the path to
@@ -77,7 +77,7 @@ fn build_candidates(
                 path: path.clone(),
                 args,
                 target: Arc::clone(tgt),
-                target_override: None,
+                ..Context::default()
             };
 
             // Look for jobs matching the operation

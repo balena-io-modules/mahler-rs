@@ -1,5 +1,5 @@
 use crate::error::Error;
-use crate::runtime::{CallWith, Channel, Context, System};
+use crate::runtime::{CallWith, Context, System};
 
 /// Trait for functions that can be used to define planning exceptions
 ///
@@ -16,7 +16,6 @@ where
     R: Into<bool>,
 {
     fn call(&self, system: &System, context: &Context) -> Result<bool, Error> {
-        self.call_with(system, context, &Channel::detached())
-            .map(Into::into)
+        self.call_with(system, context).map(Into::into)
     }
 }

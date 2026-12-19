@@ -65,7 +65,7 @@ impl<S> Deref for Args<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{Channel, FromSystem, System};
+    use crate::runtime::{FromSystem, System};
     use crate::state::State;
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
@@ -90,12 +90,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let Args(name): Args<String> = Args::from_system(
-            &system,
-            &Context::new().with_arg("name", "one"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let Args(name): Args<String> =
+            Args::from_system(&system, &Context::new().with_arg("name", "one")).unwrap();
 
         assert_eq!(name, "one");
     }
@@ -115,7 +111,6 @@ mod tests {
             &Context::new()
                 .with_arg("first", "one")
                 .with_arg("second", "two"),
-            &Channel::detached(),
         )
         .unwrap();
 
@@ -138,7 +133,6 @@ mod tests {
             &Context::new()
                 .with_arg("first", "one")
                 .with_arg("second", "two"),
-            &Channel::detached(),
         )
         .unwrap();
 

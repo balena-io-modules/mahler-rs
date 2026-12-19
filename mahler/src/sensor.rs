@@ -69,7 +69,7 @@ use tokio_stream::{Stream, StreamExt};
 use crate::error::Error;
 use crate::json::{PathArgs, Value};
 use crate::result::Result;
-use crate::runtime::{CallWith, Channel, Context, Id, System};
+use crate::runtime::{CallWith, Context, Id, System};
 use crate::serde::Serialize;
 
 /// A boxed stream of JSON values that sensors produce
@@ -133,7 +133,7 @@ where
     S: IntoSensorStream<U>,
 {
     fn call(&self, system: &System, context: &Context) -> Result<SensorStream> {
-        self.call_with(system, context, &Channel::detached())
+        self.call_with(system, context)
             .map(IntoSensorStream::into_sensor_stream)
     }
 }

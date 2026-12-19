@@ -5,7 +5,7 @@ use crate::runtime::Id;
 use crate::description::Description;
 use crate::error::Error;
 use crate::json::Patch;
-use crate::runtime::{CallWith, Channel, Context, System};
+use crate::runtime::{CallWith, Context, System};
 use crate::serde::Serialize;
 
 /// Trait for functions that can be converted into tasks
@@ -18,7 +18,7 @@ pub trait Handler<T, O>: Clone + Sync + Send + 'static {
     ///
     /// This is never called directly by the library users but it is used by mahler to simulate or
     /// run the handler on the system in the right context
-    fn call(&self, system: &System, context: &Context, channel: &Channel) -> Effect<O, Error>;
+    fn call(&self, system: &System, context: &Context) -> Effect<O, Error>;
 
     /// Get the unique identifier of the job handler
     ///
@@ -96,8 +96,8 @@ where
     F: CallWith<T, Output = R>,
     R: Into<Effect<Patch, Error>>,
 {
-    fn call(&self, system: &System, context: &Context, channel: &Channel) -> Effect<Patch, Error> {
-        self.call_with(system, context, channel)
+    fn call(&self, system: &System, context: &Context) -> Effect<Patch, Error> {
+        self.call_with(system, context)
             .map_or_else(Effect::from_error, Into::into)
     }
 
@@ -111,13 +111,8 @@ where
     F: CallWith<T, Output = R>,
     R: Into<Effect<Vec<Task>, Error>>,
 {
-    fn call(
-        &self,
-        system: &System,
-        context: &Context,
-        channel: &Channel,
-    ) -> Effect<Vec<Task>, Error> {
-        self.call_with(system, context, channel)
+    fn call(&self, system: &System, context: &Context) -> Effect<Vec<Task>, Error> {
+        self.call_with(system, context)
             .map_or_else(Effect::from_error, Into::into)
     }
 

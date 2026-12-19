@@ -83,7 +83,7 @@ impl Task for WorkUnit {
 
         // create the task future passing in our proxy channel
         let channel = Channel::from(proxy_tx);
-        let mut task_fut = std::pin::pin!(self.action.run(input, &channel));
+        let mut task_fut = std::pin::pin!(self.action.run(input, channel));
         let task_res = loop {
             // Task completion is checked first. This is safe because the ack'd
             // channel guarantees no message can be pending when the task completes

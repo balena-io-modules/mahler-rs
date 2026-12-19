@@ -8,7 +8,7 @@ use crate::sync::Sender;
 /// The `Channel` allows tasks to send state changes and rollback checkpoints back to the worker during execution,
 /// enabling real-time progress updates. This can be used by extractors to propagate changes
 /// during a long operation.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Channel {
     sender: Option<Sender<(Patch, Option<Value>)>>,
 }
@@ -29,14 +29,9 @@ impl std::fmt::Debug for Channel {
 }
 
 impl Channel {
-    /// Return true if the channel is detached
+    /// Return true if the channel is not connected to a worker, e.g. during planning
     pub fn is_detached(&self) -> bool {
         self.sender.is_none()
-    }
-
-    /// Create a detached channel. A detached channel is not connected to a worker
-    pub fn detached() -> Self {
-        Self { sender: None }
     }
 
     /// Communicate the changes to the global state, optionally updating the task

@@ -1,4 +1,3 @@
-use super::channel::Channel;
 use super::context::Context;
 use super::from_context::FromContext;
 use super::from_system::FromSystem;
@@ -15,12 +14,7 @@ pub trait CallWith<Args>: Clone + Send + Sync + 'static {
     type Output;
 
     /// Extract the arguments and call the function
-    fn call_with(
-        &self,
-        system: &System,
-        context: &Context,
-        channel: &Channel,
-    ) -> Result<Self::Output>;
+    fn call_with(&self, system: &System, context: &Context) -> Result<Self::Output>;
 
     /// Return true if every argument is scoped to the task path
     fn is_scoped() -> bool;
@@ -47,8 +41,8 @@ macro_rules! impl_call_with {
         {
             type Output = R;
 
-            fn call_with(&self, system: &System, context: &Context, channel: &Channel) -> Result<R> {
-                $(let $ty = $ty::from_system(system, context, channel)?;)*
+            fn call_with(&self, system: &System, context: &Context) -> Result<R> {
+                $(let $ty = $ty::from_system(system, context)?;)*
                 Ok(self($($ty,)*))
             }
 

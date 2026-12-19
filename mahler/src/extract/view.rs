@@ -257,7 +257,7 @@ impl<T> View<Option<T>> {
 }
 
 impl<T: DeserializeOwned> FromSystem for View<T> {
-    fn from_system(system: &System, context: &Context, channel: &Channel) -> Result<Self> {
+    fn from_system(system: &System, context: &Context) -> Result<Self> {
         let pointer = context.path.as_ref();
         let root = system.inner_state();
 
@@ -295,7 +295,7 @@ impl<T: DeserializeOwned> FromSystem for View<T> {
             initial.clone(),
             state,
             context.path.clone(),
-            channel.clone(),
+            context.channel().clone(),
         ))
     }
 }
@@ -364,12 +364,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<i32>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/one"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<i32>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/one")).unwrap();
 
         assert_eq!(view.as_ref(), Some(&1));
 
@@ -400,16 +396,13 @@ mod tests {
 
         assert!(View::<Option<i32>>::from_system(
             &system,
-            &Context::new().with_path("/numbers/one/two"),
-            &Channel::detached()
+            &Context::new().with_path("/numbers/one/two")
         )
         .is_err());
-        assert!(View::<Option<i32>>::from_system(
-            &system,
-            &Context::new().with_path("/none/two"),
-            &Channel::detached(),
-        )
-        .is_err());
+        assert!(
+            View::<Option<i32>>::from_system(&system, &Context::new().with_path("/none/two"))
+                .is_err()
+        );
     }
 
     #[test]
@@ -422,12 +415,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<i32>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/three"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<i32>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/three")).unwrap();
 
         assert_eq!(view.as_ref(), None);
 
@@ -454,12 +443,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<i32> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/two"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<i32> =
+            View::from_system(&system, &Context::new().with_path("/numbers/two")).unwrap();
         *view = 3;
 
         // Get the list changes to the view
@@ -483,18 +468,12 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        assert!(View::<i32>::from_system(
-            &system,
-            &Context::new().with_path("/numbers/three"),
-            &Channel::detached(),
-        )
-        .is_err());
-        assert!(View::<i32>::from_system(
-            &system,
-            &Context::new().with_path("/none/three"),
-            &Channel::detached(),
-        )
-        .is_err());
+        assert!(
+            View::<i32>::from_system(&system, &Context::new().with_path("/numbers/three")).is_err()
+        );
+        assert!(
+            View::<i32>::from_system(&system, &Context::new().with_path("/none/three")).is_err()
+        );
     }
 
     #[test]
@@ -507,12 +486,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<i32>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/three"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<i32>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/three")).unwrap();
 
         assert_eq!(view.as_ref(), None);
 
@@ -540,12 +515,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let view: View<Option<i32>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/three"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let view: View<Option<i32>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/three")).unwrap();
 
         assert_eq!(view.as_ref(), None);
 
@@ -574,12 +545,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<i32>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/one"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<i32>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/one")).unwrap();
 
         // Delete the value
         view.take();
@@ -603,12 +570,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<String>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/1"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<String>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/1")).unwrap();
 
         assert_eq!(view.as_ref(), Some(&"two".to_string()));
 
@@ -634,12 +597,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<String>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/2"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<String>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/2")).unwrap();
 
         assert_eq!(view.as_ref(), None);
         view.replace("three".into());
@@ -663,12 +622,8 @@ mod tests {
 
         let mut system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<String>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/1"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<String>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/1")).unwrap();
 
         // Remove the second element
         view.take();
@@ -699,12 +654,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<String>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/2"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<String>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/2")).unwrap();
 
         // Remove the third element
         view.take();
@@ -727,12 +678,8 @@ mod tests {
         })
         .unwrap();
 
-        let mut view: View<Vec<String>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Vec<String>> =
+            View::from_system(&system, &Context::new().with_path("/numbers")).unwrap();
 
         view.push("one".into());
 
@@ -776,8 +723,13 @@ mod tests {
             }
         });
 
-        let mut view: View<Vec<String>> =
-            View::from_system(&system, &Context::new().with_path("/numbers"), &channel).unwrap();
+        let mut view: View<Vec<String>> = View::from_system(
+            &system,
+            &Context::new()
+                .with_path("/numbers")
+                .with_channel(channel.clone()),
+        )
+        .unwrap();
 
         view.push("one".into());
         view.flush().await.unwrap();
@@ -835,8 +787,13 @@ mod tests {
             }
         });
 
-        let mut view: View<Vec<String>> =
-            View::from_system(&system, &Context::new().with_path("/numbers"), &channel).unwrap();
+        let mut view: View<Vec<String>> = View::from_system(
+            &system,
+            &Context::new()
+                .with_path("/numbers")
+                .with_channel(channel.clone()),
+        )
+        .unwrap();
 
         // Push items one at a time with flushes
         for i in 0..3 {
@@ -891,9 +848,13 @@ mod tests {
             }
         });
 
-        let mut view: View<Option<i32>> =
-            View::from_system(&system, &Context::new().with_path("/numbers/new"), &channel)
-                .unwrap();
+        let mut view: View<Option<i32>> = View::from_system(
+            &system,
+            &Context::new()
+                .with_path("/numbers/new")
+                .with_channel(channel.clone()),
+        )
+        .unwrap();
 
         // Create a new value
         view.replace(42);
@@ -950,8 +911,9 @@ mod tests {
 
         let mut view: View<Option<i32>> = View::from_system(
             &system,
-            &Context::new().with_path("/numbers/to_delete"),
-            &channel,
+            &Context::new()
+                .with_path("/numbers/to_delete")
+                .with_channel(channel.clone()),
         )
         .unwrap();
 
@@ -991,12 +953,8 @@ mod tests {
         })
         .unwrap();
 
-        let mut view: View<Vec<i32>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Vec<i32>> =
+            View::from_system(&system, &Context::new().with_path("/numbers")).unwrap();
 
         view.push(10);
 
@@ -1040,8 +998,13 @@ mod tests {
             }
         });
 
-        let mut view: View<Vec<i32>> =
-            View::from_system(&system, &Context::new().with_path("/numbers"), &channel).unwrap();
+        let mut view: View<Vec<i32>> = View::from_system(
+            &system,
+            &Context::new()
+                .with_path("/numbers")
+                .with_channel(channel.clone()),
+        )
+        .unwrap();
 
         view.push(10);
         view.commit().await.unwrap();
@@ -1099,9 +1062,13 @@ mod tests {
             }
         });
 
-        let mut view: View<Option<i32>> =
-            View::from_system(&system, &Context::new().with_path("/numbers/new"), &channel)
-                .unwrap();
+        let mut view: View<Option<i32>> = View::from_system(
+            &system,
+            &Context::new()
+                .with_path("/numbers/new")
+                .with_channel(channel.clone()),
+        )
+        .unwrap();
 
         view.replace(42);
         view.commit().await.unwrap();

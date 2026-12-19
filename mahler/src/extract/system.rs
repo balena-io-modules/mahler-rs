@@ -1,5 +1,5 @@
 use crate::result::Result;
-use crate::runtime::{Channel, Context, FromSystem, System as SystemState};
+use crate::runtime::{Context, FromSystem, System as SystemState};
 use crate::serde::de::DeserializeOwned;
 
 /// Extracts the global system state managed by the [Worker](`crate::worker::Worker`)
@@ -39,7 +39,7 @@ use crate::serde::de::DeserializeOwned;
 pub struct System<S>(pub S);
 
 impl<S: DeserializeOwned> FromSystem for System<S> {
-    fn from_system(system: &SystemState, _: &Context, _: &Channel) -> Result<Self> {
+    fn from_system(system: &SystemState, _: &Context) -> Result<Self> {
         super::deserialize(system.inner_state()).map(Self)
     }
 

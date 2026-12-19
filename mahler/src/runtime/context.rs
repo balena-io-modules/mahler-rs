@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use jsonptr::{PointerBuf, Token};
 
+use super::channel::Channel;
 use crate::json::{Path, PathArgs, Value};
 
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug)]
 /// Describes the Task applicability context
 pub struct Context {
     /// The global target passed to the planner
@@ -21,6 +22,9 @@ pub struct Context {
 
     /// The task path arguments if any
     pub args: PathArgs,
+
+    /// The channel to the worker. Only connected while the task runs
+    pub(crate) channel: Channel,
 }
 
 impl Context {
@@ -67,6 +71,16 @@ impl Context {
                 .resolve(self.target.as_ref())
                 .unwrap_or(&Value::Null)
         })
+    }
+
+    /// Return the channel to communicate state changes to the worker
+    pub fn channel(&self) -> &Channel {
+        &self.channel
+    }
+
+    /// Return a new context connected to the given channel
+    pub(crate) fn with_channel(self, channel: Channel) -> Self {
+        Self { channel, ..self }
     }
 
     /// Return a new context with the provided path arguments

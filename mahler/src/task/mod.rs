@@ -36,7 +36,7 @@ pub mod prelude {
 
 type ActionOutput = Pin<Box<dyn Future<Output = Result<Patch>> + Send>>;
 type DryRun = Arc<dyn Fn(&System, &Context) -> Result<Patch> + Send + Sync>;
-type Run = Arc<dyn Fn(&System, &Context, &Channel) -> ActionOutput + Send + Sync>;
+type Run = Arc<dyn Fn(&System, &Context) -> ActionOutput + Send + Sync>;
 type Expand = Arc<dyn Fn(&System, &Context) -> Result<Vec<Task>> + Send + Sync>;
 type Describe = Arc<dyn Fn(&Context) -> Result<String> + Send + Sync>;
 
@@ -98,15 +98,11 @@ impl Task {
             Kind::Action {
                 scoped,
                 dry_run: Arc::new(move |system: &System, context: &Context| {
-                    dry_run_handler
-                        .call(system, context, &Channel::detached())
-                        .pure()
+                    dry_run_handler.call(system, context).pure()
                 }),
-                run: Arc::new(
-                    move |system: &System, context: &Context, channel: &Channel| {
-                        Box::pin(handler.call(system, context, channel).run())
-                    },
-                ),
+                run: Arc::new(move |system: &System, context: &Context| {
+                    Box::pin(handler.call(system, context).run())
+                }),
             },
         )
     }
@@ -119,7 +115,7 @@ impl Task {
             handler.id(),
             Kind::Method {
                 expand: Arc::new(move |system: &System, context: &Context| {
-                    handler.call(system, context, &Channel::detached()).pure()
+                    handler.call(system, context).pure()
                 }),
             },
         )
@@ -170,10 +166,13 @@ impl Task {
     }
 
     /// Run the action on the system and return a list of changes
-    pub(crate) async fn run(&self, system: &System, channel: &Channel) -> Result<Patch> {
+    pub(crate) async fn run(&self, system: &System, channel: Channel) -> Result<Patch> {
         debug_assert!(matches!(&self.kind, Kind::Action { .. }));
         match &self.kind {
-            Kind::Action { run, .. } => run(system, &self.context, channel).await,
+            Kind::Action { run, .. } => {
+                let context = self.context.clone().with_channel(channel);
+                run(system, &context).await
+            }
             Kind::Method { .. } => Err(Error::internal(format!("{self} is not an action"))),
         }
     }
@@ -401,7 +400,7 @@ mod tests {
 
         {
             // Run the action
-            let changes = task.run(&system, &Channel::detached()).await.unwrap();
+            let changes = task.run(&system, Channel::default()).await.unwrap();
 
             // The referenced value was modified
             assert_eq!(
@@ -421,7 +420,7 @@ mod tests {
 
         {
             // Run the action
-            let changes = task.run(&system, &Channel::detached()).await.unwrap();
+            let changes = task.run(&system, Channel::default()).await.unwrap();
 
             // The referenced value was modified
             assert_eq!(
@@ -440,7 +439,7 @@ mod tests {
         let task = plus_one_async_with_error.with_target(1);
 
         {
-            let res = task.run(&system, &Channel::detached()).await;
+            let res = task.run(&system, Channel::default()).await;
             assert!(res.is_err());
             assert_eq!(res.unwrap_err().to_string(), "some error happened");
         }
@@ -527,7 +526,7 @@ mod tests {
 
         {
             // Run the action
-            let changes = task.run(&system, &Channel::detached()).await.unwrap();
+            let changes = task.run(&system, Channel::default()).await.unwrap();
 
             // Only the referenced value was modified
             assert_eq!(
