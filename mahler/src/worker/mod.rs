@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use async_stream::try_stream;
 use jsonptr::{Pointer, PointerBuf};
+use tokio::sync::RwLock;
 use tokio_stream::{Stream, StreamExt, StreamMap};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn, Instrument, Span};
 
 use crate::dag::ExecutionStatus;
@@ -22,15 +24,13 @@ use crate::runtime::{Context, Resources, System};
 use crate::sensor::{Sensor, SensorBuilder, SensorRouter, SensorStream};
 use crate::serde::{de::DeserializeOwned, Serialize};
 use crate::state::State;
-use crate::sync::{channel, rw_lock, Interrupt, Reader, WithAck, Writer};
+use crate::sync::{channel, WithAck};
 use crate::task::{Id as TaskId, Task};
 
-mod auto_interrupt;
 mod domain;
 mod planner;
 mod workflow;
 
-use auto_interrupt::AutoInterrupt;
 use domain::Domain;
 
 pub use workflow::{Ignored, Workflow};
@@ -797,7 +797,7 @@ impl<O: State> Worker<O, Ready> {
             let sensor_router = self.inner.sensor_router;
             let state = StreamState::new(system, sensor_router)?;
 
-            let mut sensor_stream = pin!(listen_stream(state, Interrupt::new()));
+            let mut sensor_stream = pin!(listen_stream(state, CancellationToken::new()));
             while let Some(local_state) = sensor_stream.next().await {
                 yield local_state?;
             }
@@ -1195,8 +1195,8 @@ impl<O: State> Worker<O, Ready> {
 
 /// Shared state for workflow stream execution
 struct StreamState {
-    system_reader: Reader<System>,
-    system_writer: Writer<System>,
+    // the stream is the only writer, workflow tasks only read
+    system: Arc<RwLock<System>>,
     sensor_streams: StreamMap<PointerBuf, SensorStream>,
     sensor_router: SensorRouter,
 }
@@ -1212,11 +1212,8 @@ impl StreamState {
             Self::try_subscribe(&system, &path, &sensor_router, &mut sensor_streams)?;
         }
 
-        let (system_reader, system_writer) = rw_lock(system);
-
         Ok(Self {
-            system_reader,
-            system_writer,
+            system: Arc::new(RwLock::new(system)),
             sensor_streams,
             sensor_router,
         })
@@ -1261,7 +1258,7 @@ impl StreamState {
         patch: &Patch,
         on_conflict: impl FnOnce(Error) -> Error,
     ) -> Result<O> {
-        let mut system = self.system_writer.write().await;
+        let mut system = self.system.write().await;
         system.patch(patch).map_err(on_conflict)?;
 
         // Remove subscriptions for deleted paths
@@ -1338,18 +1335,17 @@ where
 
         // Create patch channel and spawn workflow task
         let (patch_tx, mut patch_rx) = channel::<Patch>(100);
-        let system_reader = state.system_reader.clone();
-        let interrupt = Interrupt::new();
+        let system = Arc::clone(&state.system);
+        let interrupt = CancellationToken::new();
         let workflow_interrupt = interrupt.clone();
         let workflow_handle = tokio::spawn(async move {
-            workflow.execute(&system_reader, patch_tx, workflow_interrupt).await
+            workflow.execute(&system, patch_tx, workflow_interrupt).await
         }.instrument(current_span));
 
         // make sure that returning from this function or
         // dropping the stream interrupts the workflow that is running in a separate
         // task
-        let drop_interrupt = AutoInterrupt::from(interrupt);
-        let interrupt = drop_interrupt.clone();
+        let _drop_guard = interrupt.clone().drop_guard();
 
         // Phase 1: Executing loop - poll patches and sensors concurrently
         loop {
@@ -1427,7 +1423,10 @@ where
     }
 }
 
-fn listen_stream<O>(mut state: StreamState, interrupt: Interrupt) -> impl Stream<Item = Result<O>>
+fn listen_stream<O>(
+    mut state: StreamState,
+    interrupt: CancellationToken,
+) -> impl Stream<Item = Result<O>>
 where
     O: State + DeserializeOwned + Unpin + Send + 'static,
 {
@@ -1435,7 +1434,7 @@ where
         loop {
             let (path, result) = tokio::select! {
                 biased;
-                _ = interrupt.wait() => break,
+                _ = interrupt.cancelled() => break,
                 sensor_result = state.sensor_streams.next() => match sensor_result {
                     Some((path, result)) => (path, result),
                     _ => break

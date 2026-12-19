@@ -1,16 +1,17 @@
 //! Types and utilities to generate and execute task Workflows
 
-use async_trait::async_trait;
 use json_patch::AddOperation;
 use jsonptr::resolve::ResolveError;
 use std::fmt::{self, Display};
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, instrument};
 
 use crate::dag::{self, Dag, ExecutionStatus, Task};
 use crate::error::{AggregateError, Error, ErrorKind};
 use crate::json::{Operation, Patch, PatchOperation, RemoveOperation, ReplaceOperation, Value};
 use crate::runtime::{Channel, System};
-use crate::sync::{channel, Interrupt, Reader, Sender};
+use crate::sync::{channel, Sender};
 use crate::task::Task as Action;
 
 #[derive(Clone)]
@@ -41,7 +42,6 @@ impl Display for WorkUnit {
     }
 }
 
-#[async_trait]
 impl Task for WorkUnit {
     type Input = System;
     type Changes = Patch;
@@ -259,11 +259,11 @@ impl Workflow {
 
     pub(super) async fn execute(
         self,
-        sys_reader: &Reader<System>,
+        system: &RwLock<System>,
         patch_tx: Sender<Patch>,
-        interrupt: Interrupt,
+        interrupt: CancellationToken,
     ) -> Result<ExecutionStatus, AggregateError<Error>> {
-        dag::execute(&self.dag, sys_reader, patch_tx, interrupt).await
+        dag::execute(&self.dag, system, patch_tx, interrupt).await
     }
 }
 

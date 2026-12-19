@@ -601,7 +601,7 @@ async fn test_stream_continues_reporting_sensors_after_workflow_completes() {
         })
         .unwrap();
 
-    let interrupt = Interrupt::new();
+    let interrupt = CancellationToken::new();
     let interrupt_clone = interrupt.clone();
 
     // Collect all state updates
@@ -637,7 +637,7 @@ async fn test_stream_continues_reporting_sensors_after_workflow_completes() {
                     let interrupt = interrupt_clone.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(80)).await;
-                        interrupt.trigger();
+                        interrupt.cancel();
                     });
                 }
             }

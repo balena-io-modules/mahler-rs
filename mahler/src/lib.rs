@@ -497,7 +497,7 @@ pub mod result;
 pub mod sensor;
 pub mod serde;
 pub mod state;
-pub mod sync;
+mod sync;
 pub mod task;
 pub mod worker;
 

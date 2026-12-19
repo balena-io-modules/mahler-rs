@@ -10,7 +10,6 @@ license = "Apache-2.0"
 rust-version = "1.81"
 
 [workspace.dependencies]
-async-trait = "0.1.92"
 futures = "0.3.34"
 json-patch = "4.2.0"
 jsonptr = "0.7.1"
@@ -28,6 +27,10 @@ features = [ "derive" ]
 version = "1.53.3"
 default-features = false
 features = [ "rt", "sync", "macros" ]
+
+[workspace.dependencies.tokio-util]
+version = "0.7.19"
+default-features = false
 
 [workspace.dependencies.tokio-stream]
 version = "0.1.19"
