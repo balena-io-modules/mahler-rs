@@ -4,18 +4,13 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Clone)]
+/// A collection of shared resources, indexed by type
+#[derive(Clone, Default)]
 pub struct Resources(HashMap<TypeId, Arc<dyn Any + Send + Sync>>);
-
-impl Default for Resources {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 impl Resources {
     pub fn new() -> Self {
-        Self(HashMap::new())
+        Self::default()
     }
 
     pub fn insert<R>(&mut self, res: R)
@@ -31,12 +26,8 @@ impl Resources {
         R: Send + Sync + 'static,
     {
         let type_id = TypeId::of::<R>();
-        self.0.get(&type_id).and_then(|res| {
-            // Clone the Arc<dyn Any + Send + Sync> first
-            let arc = Arc::clone(res);
-
-            // Then downcast it into Arc<E>
-            arc.downcast::<R>().ok()
-        })
+        self.0
+            .get(&type_id)
+            .and_then(|res| Arc::clone(res).downcast::<R>().ok())
     }
 }

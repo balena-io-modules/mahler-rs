@@ -15,7 +15,9 @@ use super::resources::Resources;
 #[derive(Clone)]
 pub struct System {
     state: Value,
-    resources: Resources,
+    // resources never change after the worker is initialized, so copies of the
+    // system share them
+    resources: Arc<Resources>,
 }
 
 impl std::fmt::Debug for System {
@@ -45,7 +47,7 @@ impl System {
         let state = serde_json::to_value(state)?;
         Ok(Self {
             state,
-            resources: Resources::new(),
+            resources: Arc::default(),
         })
     }
 
@@ -69,7 +71,7 @@ impl System {
 
     /// Update the system resources
     pub fn set_resources(&mut self, resources: Resources) {
-        self.resources = resources;
+        self.resources = Arc::new(resources);
     }
 
     /// Get a reference resource of type `<R>` from the system
