@@ -2,6 +2,8 @@
 
 use json_patch::AddOperation;
 use jsonptr::resolve::ResolveError;
+use jsonptr::Pointer;
+use std::borrow::Cow;
 use std::fmt::{self, Display};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -65,19 +67,15 @@ impl Task for WorkUnit {
             ));
         }
 
-        // Take snapshot of the state at the task path before execution
-        // this is the initial state passed to the task
+        // The value at the task path to restore if the task fails. Starts as the
+        // value before running the task and moves forward on every commit
         let ptr = self.action.context().path.as_ref();
-        let mut initial_state = match ptr.resolve(input.inner_state()) {
-            Ok(value) => Some(value.clone()),
-            Err(ResolveError::NotFound { .. } | ResolveError::OutOfBounds { .. }) => None,
-            // this should not happen at this point
-            Err(e) => return Err(Error::internal(e)),
-        };
+        let mut rollback_point = resolve(ptr, input)?.map(Cow::Borrowed);
 
-        // Track global state locally to compute rollback. Safe because the DAG
-        // guarantees non-overlapping paths between concurrent tasks.
-        let mut system_state = input.clone();
+        // Copy of the input state including the changes sent by the task, only
+        // created if the task sends changes before terminating. Tracking the state locally
+        // is safe because the DAG guarantees non-overlapping paths between concurrent tasks.
+        let mut system_state: Option<System> = None;
 
         let (proxy_tx, mut proxy_rx) = channel::<(Patch, Option<Value>)>(1);
 
@@ -88,17 +86,14 @@ impl Task for WorkUnit {
             // Task completion is checked first. This is safe because the ack'd
             // channel guarantees no message can be pending when the task completes
             // (the task blocks on ack before it can return).
-            let checkpoint = tokio::select! {
+            tokio::select! {
                 biased;
-                res = &mut task_fut => {
-                    break res
-                },
+                res = &mut task_fut => break res,
                 res = proxy_rx.recv() => match res {
                     Some(mut msg) => {
                         let (changes, checkpoint) = std::mem::take(&mut msg.data);
 
-                        // patch our local copy of the global state
-                        system_state.patch(&changes)?;
+                        system_state.get_or_insert_with(|| input.clone()).patch(&changes)?;
 
                         // propagate changes upstream
                         sender.send(changes).await.map_err(Error::internal)?;
@@ -106,62 +101,57 @@ impl Task for WorkUnit {
                         // tell the task to continue
                         msg.ack();
 
-                        checkpoint
+                        if let Some(value) = checkpoint {
+                            rollback_point = Some(Cow::Owned(value));
+                        }
                     },
                     None => break Err(Error::internal("task channel closed")),
                 },
-            };
-
-            // update the initial state if a checkpoint was provided
-            if let Some(value) = checkpoint {
-                initial_state = Some(value);
             }
         };
 
-        // if the task terminated successfully just return the changes
         let err = match task_res {
             Ok(patch) => return Ok(patch),
             Err(e) => e,
         };
 
-        // otherwise look for the final state at the path
-        let final_state = match ptr.resolve(system_state.inner_state()) {
-            Ok(value) => Some(value),
-            Err(ResolveError::NotFound { .. } | ResolveError::OutOfBounds { .. }) => None,
-            // this should not happen at this point
-            Err(e) => return Err(Error::internal(e)),
+        // if the task sent no changes there is nothing to roll back
+        let Some(system_state) = system_state else {
+            return Err(err);
         };
 
-        // Prepare rollback: compare final state against the rollback target
-        // (checkpoint or initial). Check equality first so we can move
-        // initial_state into the patch without cloning.
-        let rollback = if final_state == initial_state.as_ref() {
-            vec![]
-        } else {
-            match (final_state, initial_state) {
-                (Some(_), None) => vec![PatchOperation::Remove(RemoveOperation {
-                    path: ptr.to_buf(),
-                })],
-                (None, Some(value)) => vec![PatchOperation::Add(AddOperation {
-                    path: ptr.to_buf(),
-                    value,
-                })],
-                (Some(_), Some(value)) => vec![PatchOperation::Replace(ReplaceOperation {
-                    path: ptr.to_buf(),
-                    value,
-                })],
-                _ => unreachable!(),
-            }
-        };
-
-        if !rollback.is_empty() {
+        let final_state = resolve(ptr, &system_state)?;
+        if final_state != rollback_point.as_deref() {
+            let path = ptr.to_buf();
+            let rollback = match (final_state, rollback_point) {
+                (Some(_), None) => PatchOperation::Remove(RemoveOperation { path }),
+                (None, Some(value)) => PatchOperation::Add(AddOperation {
+                    path,
+                    value: value.into_owned(),
+                }),
+                (Some(_), Some(value)) => PatchOperation::Replace(ReplaceOperation {
+                    path,
+                    value: value.into_owned(),
+                }),
+                (None, None) => unreachable!("values are different"),
+            };
             sender
-                .send(Patch(rollback))
+                .send(Patch(vec![rollback]))
                 .await
                 .map_err(Error::internal)?;
         }
 
         Err(err)
+    }
+}
+
+/// Return the value at the pointer, or `None` if it does not exist
+fn resolve<'a>(ptr: &Pointer, system: &'a System) -> Result<Option<&'a Value>, Error> {
+    match ptr.resolve(system.inner_state()) {
+        Ok(value) => Ok(Some(value)),
+        Err(ResolveError::NotFound { .. } | ResolveError::OutOfBounds { .. }) => Ok(None),
+        // the path was validated during planning, so this should not happen
+        Err(e) => Err(Error::internal(e)),
     }
 }
 
