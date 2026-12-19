@@ -78,6 +78,13 @@ impl Context {
         &self.channel
     }
 
+    /// Return true if the context belongs to a task being run by the worker, and false
+    /// during planning
+    pub fn is_running(&self) -> bool {
+        // the channel is only connected while the task runs
+        !self.channel.is_detached()
+    }
+
     /// Return a new context connected to the given channel
     pub(crate) fn with_channel(self, channel: Channel) -> Self {
         Self { channel, ..self }

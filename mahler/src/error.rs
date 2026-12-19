@@ -23,6 +23,8 @@ pub enum ErrorKind {
     UnregisteredJob,
     /// An argument required for the job is missing in method invocation
     MissingArgs,
+    /// A [resource](`crate::extract::Res`) required by the job was not configured in the Worker
+    MissingResource,
     /// Max search depth exceeded during. Usually caused by an underspecified job
     PlanningOverflow,
     /// An I/O error happened with the job at runtime
@@ -41,6 +43,7 @@ impl ErrorKind {
             ConditionNotMet => "condition failed",
             UnregisteredJob => "job not found",
             MissingArgs => "missing arguments",
+            MissingResource => "missing resource",
             PlanningOverflow => "max search depth reached during planning",
             Runtime => "runtime error",
             Internal => "internal error",

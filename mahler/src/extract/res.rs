@@ -1,12 +1,18 @@
+use std::ops::Deref;
 use std::sync::Arc;
 
+use crate::error::{Error, ErrorKind};
 use crate::result::Result;
 use crate::runtime::{Context, FromSystem, System};
 
 /// Extracts a shared system resource
 ///
 /// This extractor will look for a resource of type `<R>` for the [Worker](`crate::worker::Worker`) and
-/// provides read-only access to a resource reference if it exists.
+/// provides read-only access to the resource by dereferencing `Res<R>`.
+///
+/// Resources are not required for planning, so a worker can find workflows without its
+/// resources configured (e.g. in tests). Only use the resource inside the IO part of a handler
+/// (see [`with_io`](`crate::task::with_io`)). When the task runs, extraction fails if the resource is not configured.
 ///
 /// # Example
 ///
@@ -80,12 +86,10 @@ use crate::runtime::{Context, FromSystem, System};
 /// fn edit_resources(view: View<i32>, config: Res<MyConfig>) -> IO<i32> {
 ///     // update view
 ///     with_io(view, |view| async move {
-///         if let Some(config) = config.as_ref() {
-///             // this is possible but it may interfere with the workflow execution
-///             // if there are multiple writers running concurrently
-///             let mut conf = config.write().await;
-///             *conf = String::from("bar");
-///         }
+///         // this is a valid use case but it may interfere with the workflow execution
+///         // if there are multiple writers running concurrently
+///         let mut conf = config.write().await;
+///         *conf = String::from("bar");
 ///
 ///         Ok(view)
 ///     })
@@ -97,21 +101,53 @@ use crate::runtime::{Context, FromSystem, System};
 ///     .initial_state(SystemState {/* ... */})
 ///     .unwrap();
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Res<R>(Option<Arc<R>>);
 
+// derived Clone would require `R: Clone`, cloning the `Arc` does not
+impl<R> Clone for Res<R> {
+    fn clone(&self) -> Self {
+        Res(self.0.clone())
+    }
+}
+
 impl<R> Res<R> {
-    /// Returns a reference to the resource wrapped in an Option
-    ///
-    /// Returns None if the resource is not defined on the system
-    pub fn as_ref(&self) -> Option<&R> {
+    /// Return a reference to the resource, or `None` if the resource is not
+    /// configured on the Worker
+    pub(crate) fn as_inner_ref(&self) -> Option<&R> {
         self.0.as_deref()
     }
 }
 
+impl<R> Deref for Res<R> {
+    type Target = R;
+
+    /// # Panics
+    ///
+    /// Panics if the resource is not configured on the Worker. This can only happen
+    /// during planning.
+    fn deref(&self) -> &R {
+        self.as_inner_ref().unwrap_or_else(|| {
+            panic!(
+                "resource {} is not available, do NOT read resources during planning",
+                std::any::type_name::<R>()
+            )
+        })
+    }
+}
+
+/// Resources are not required for planning, so extraction only fails with
+/// [`ErrorKind::MissingResource`] when the task runs and the resource was not
+/// configured on the Worker.
 impl<R: Send + Sync + 'static> FromSystem for Res<R> {
-    fn from_system(system: &System, _: &Context) -> Result<Self> {
-        let arc = system.resource::<R>();
-        Ok(Res(arc))
+    fn from_system(system: &System, context: &Context) -> Result<Self> {
+        let resource = system.resource::<R>();
+        if resource.is_none() && context.is_running() {
+            return Err(Error::new(
+                ErrorKind::MissingResource,
+                format!("no resource of type {}", std::any::type_name::<R>()),
+            ));
+        }
+        Ok(Res(resource))
     }
 }

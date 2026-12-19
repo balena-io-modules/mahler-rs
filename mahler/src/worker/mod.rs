@@ -1394,6 +1394,9 @@ where
                         ErrorKind::Runtime | ErrorKind::ConditionNotMet => {
                             recoverable.push(e);
                         }
+                        // The Worker was built without a resource a job needs. This is a
+                        // configuration error the caller must fix, not a mahler bug.
+                        ErrorKind::MissingResource => Err(e)?,
                         _ => other.push(e),
                     }
                 }
