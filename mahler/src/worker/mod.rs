@@ -618,8 +618,6 @@ impl<O> Worker<O, Uninitialized> {
     /// meaning only one resource of each type is allowed. If multiple resources of the same type
     /// are configured, only the last one will be used.
     ///
-    /// This method consumes self to use when chaining calls during Worker build
-    ///
     /// ```rust
     /// use serde::{Deserialize, Serialize};
     /// use mahler::worker::{Worker, Uninitialized};
@@ -660,53 +658,6 @@ impl<O> Worker<O, Uninitialized> {
     {
         self.inner.resources.insert(res);
         self
-    }
-
-    /// Add/update a shared resource to use within tasks
-    ///
-    /// Resources are stored by [TypeId](`std::any::TypeId`),
-    /// meaning only one resource of each type is allowed. If multiple resources of the same type
-    /// are configured, only the last one will be used.
-    ///
-    /// ```rust
-    /// use mahler::state::State;
-    /// use mahler::worker::{Worker, Uninitialized};
-    ///
-    /// #[derive(State)]
-    /// struct StateModel;
-    ///
-    /// // MyConnection represents a shared resource
-    /// struct MyConnection;
-    ///
-    /// let conn = MyConnection {/* .. */};
-    /// let otherconn = MyConnection { /* .. */};
-    ///
-    /// let mut worker: Worker<StateModel, Uninitialized> = Worker::new()
-    ///         // add conn as resource
-    ///         .resource(conn);
-    ///
-    /// // replace the connection
-    /// worker.use_resource(otherconn);
-    /// ```
-    ///
-    /// Resources can be accessed by jobs using the [Res extractor](`crate::extract::Res`).
-    ///
-    /// ```rust
-    /// use mahler::extract::Res;
-    ///
-    /// struct MyConnection;
-    ///
-    /// fn job_with_resource(res: Res<MyConnection>) {
-    ///     // Access the worker MyConnection instance by dereferencing `res`.
-    ///     // Initializing the extractor will fail if no resource of type MyConnection
-    ///     // has been assigned to the worker.
-    /// }
-    /// ```
-    pub fn use_resource<R>(&mut self, res: R)
-    where
-        R: Send + Sync + 'static,
-    {
-        self.inner.resources.insert(res);
     }
 
     /// Provide the initial worker state

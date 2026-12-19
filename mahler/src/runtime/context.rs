@@ -32,14 +32,6 @@ impl Context {
         Self::default()
     }
 
-    /// Return a new context with the provided task-specific target override
-    pub fn with_target_override(self, target: Value) -> Self {
-        Self {
-            target_override: Some(target),
-            ..self
-        }
-    }
-
     /// Return a new context with the provided path
     pub fn with_path(self, path: impl AsRef<str>) -> Self {
         let path = Path::new(

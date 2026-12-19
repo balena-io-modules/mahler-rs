@@ -1,7 +1,6 @@
 //! Error handling types
 
 use std::fmt;
-use std::ops::{Deref, DerefMut};
 
 #[doc(hidden)]
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -140,19 +139,5 @@ where
             writeln!(f, "- {e}")?;
         }
         Ok(())
-    }
-}
-
-impl<E> Deref for AggregateError<E> {
-    type Target = Vec<E>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<E> DerefMut for AggregateError<E> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
     }
 }
