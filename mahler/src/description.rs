@@ -9,8 +9,7 @@ pub(crate) type DescribeFn = Arc<dyn Fn(&Context) -> Result<String, Error> + Sen
 /// Trait for functions that can be used to describe a task
 ///
 /// A description is any function that accepts zero or more context "[extractors](`crate::extract`)" as
-/// arguments and returns a String. A context extractor is a type that implements
-/// [FromContext](`crate::runtime::FromContext`)
+/// arguments and returns a String.
 ///
 /// Supported context extractors are
 ///
@@ -18,6 +17,7 @@ pub(crate) type DescribeFn = Arc<dyn Fn(&Context) -> Result<String, Error> + Sen
 /// - [`crate::extract::Args`] to extract the task args
 /// - [`crate::extract::Path`] to extract the task path
 pub trait Description<T>: Clone + Sync + Send + 'static {
+    #[doc(hidden)]
     fn call(&self, context: &Context) -> Result<String, Error>;
 }
 

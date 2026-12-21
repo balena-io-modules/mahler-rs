@@ -6,14 +6,14 @@ use std::{
 
 /// A collection of shared resources, indexed by type
 #[derive(Clone, Default)]
-pub struct Resources(HashMap<TypeId, Arc<dyn Any + Send + Sync>>);
+pub(crate) struct Resources(HashMap<TypeId, Arc<dyn Any + Send + Sync>>);
 
 impl Resources {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub fn insert<R>(&mut self, res: R)
+    pub(crate) fn insert<R>(&mut self, res: R)
     where
         R: Send + Sync + 'static,
     {
@@ -21,7 +21,7 @@ impl Resources {
         self.0.insert(type_id, Arc::new(res));
     }
 
-    pub fn get<R>(&self) -> Option<Arc<R>>
+    pub(crate) fn get<R>(&self) -> Option<Arc<R>>
     where
         R: Send + Sync + 'static,
     {

@@ -5,7 +5,7 @@ use super::system::System;
 use crate::result::Result;
 
 /// Trait for types that can be initialized from a system state and a given context
-pub trait FromSystem: Sized {
+pub(crate) trait FromSystem: Sized {
     /// Try to initialize an extractor from the system state and task context
     fn from_system(state: &System, context: &Context) -> Result<Self>;
 

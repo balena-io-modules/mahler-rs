@@ -18,6 +18,7 @@ pub trait Handler<T, O>: Clone + Sync + Send + 'static {
     ///
     /// This is never called directly by the library users but it is used by mahler to simulate or
     /// run the handler on the system in the right context
+    #[doc(hidden)]
     fn call(&self, system: &System, context: &Context) -> Effect<O, Error>;
 
     /// Get the unique identifier of the job handler
@@ -30,7 +31,7 @@ pub trait Handler<T, O>: Clone + Sync + Send + 'static {
         Id::of::<Self>()
     }
 
-    /// Create a task from the handler using the default [Context](`crate::runtime::Context`)
+    /// Create a task from the handler using the default context
     ///
     /// The generated task can be modified using [`Task::with_target`] and [`Task::with_arg`]
     fn into_task(self) -> Task;

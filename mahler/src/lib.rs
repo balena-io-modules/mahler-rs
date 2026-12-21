@@ -153,7 +153,7 @@
 //! or may not perform IO. A [Job](`job::Job`) is the configuration of a task to an operation on
 //! the system state.
 //!
-//! A task is defined via a [Handler](`task::Handler`) and is applied to a specific [Context](`runtime::Context`), which is composed of
+//! A task is defined via a [Handler](`task::Handler`) and is applied to a specific context, which is composed of
 //! an application path (a [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to a part of the
 //! system state), an optional target and zero or more path arguments.
 //!
@@ -163,7 +163,7 @@
 //!
 //! ## Extractors
 //!
-//! An extractor is a type that implements [FromSystem](`runtime::FromSystem`). Extractors are how
+//! An extractor is one of the types in the [extract] module. Extractors are how
 //! the planning/execution context is passed to the handler.
 //!
 //! ```rust
@@ -497,9 +497,9 @@ pub mod result;
 pub mod sensor;
 pub mod serde;
 pub mod state;
-mod sync;
 pub mod task;
 pub mod worker;
 
 mod description;
 mod runtime;
+mod sync;

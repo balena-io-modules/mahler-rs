@@ -38,8 +38,9 @@ impl Job {
     /// Set a human readable description for the Job
     ///
     /// A [description](`crate::job::Description`) is any function that accepts zero or more context
-    /// extractors and returns a String. A context extractor is a type that implements
-    /// [FromContext](`crate::runtime::FromContext`)
+    /// extractors and returns a String. The supported context
+    /// extractors are [`Target`](`crate::extract::Target`), [`Args`](`crate::extract::Args`) and
+    /// [`Path`](`crate::extract::Path`)
     ///
     /// The description will be used to describe the tasks used by the crate
     /// [observability features](`crate#observability`) and for human readable logs

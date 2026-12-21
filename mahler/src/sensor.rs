@@ -77,7 +77,7 @@ pub type SensorStream = Pin<Box<dyn Stream<Item = Result<Value>> + Send + 'stati
 
 /// Trait for functions that can be converted into sensors
 ///
-/// A SensorBuilder is any function that accepts zero or more [extractors](`FromSystem`) as
+/// A SensorBuilder is any function that accepts zero or more [extractors](`crate::extract`) as
 /// arguments and returns something that can be converted into a [`Stream`] of values.
 ///
 /// Note that the builder is only called when the sensor is initialized, thus system extractors
@@ -86,6 +86,7 @@ pub trait SensorBuilder<T, U>: Clone + Sync + Send + 'static {
     /// Create the sensor stream from the given context
     ///
     /// This is called when subscribing to a sensor for a specific path.
+    #[doc(hidden)]
     fn call(&self, system: &System, context: &Context) -> Result<SensorStream>;
 }
 

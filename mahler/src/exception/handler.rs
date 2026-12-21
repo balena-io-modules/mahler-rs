@@ -4,9 +4,9 @@ use crate::runtime::{CallWith, Context, System};
 /// Trait for functions that can be used to define planning exceptions
 ///
 /// An exception is any function that accepts zero or more "[extractors](`crate::extract`)" as
-/// arguments and returns a boolean. An extractor is a type that implements
-/// [FromSystem](`crate::runtime::FromSystem`)
+/// arguments and returns a boolean.
 pub trait ExceptionHandler<T>: Clone + Sync + Send + 'static {
+    #[doc(hidden)]
     fn call(&self, system: &System, context: &Context) -> Result<bool, Error>;
 }
 

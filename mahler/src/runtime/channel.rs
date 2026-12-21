@@ -9,7 +9,7 @@ use crate::sync::Sender;
 /// enabling real-time progress updates. This can be used by extractors to propagate changes
 /// during a long operation.
 #[derive(Clone, Default)]
-pub struct Channel {
+pub(crate) struct Channel {
     sender: Option<Sender<(Patch, Option<Value>)>>,
 }
 
@@ -30,13 +30,13 @@ impl std::fmt::Debug for Channel {
 
 impl Channel {
     /// Return true if the channel is not connected to a worker, e.g. during planning
-    pub fn is_detached(&self) -> bool {
+    pub(crate) fn is_detached(&self) -> bool {
         self.sender.is_none()
     }
 
     /// Communicate the changes to the global state, optionally updating the task
     /// rollback checkpoint
-    pub async fn send(&self, changes: Patch, checkpoint: Option<Value>) -> Result<()> {
+    pub(crate) async fn send(&self, changes: Patch, checkpoint: Option<Value>) -> Result<()> {
         if let Some(sender) = self.sender.as_ref() {
             sender
                 .send((changes, checkpoint))

@@ -40,7 +40,7 @@ impl System {
     ///
     /// It will return an [Error](`crate::error::Error`) of type [ErrorKind::Serialization](`crate::error::ErrorKind::Serialization`) if the
     /// state cannot be serialized into JSON
-    pub fn try_from<S>(state: S) -> Result<Self>
+    pub(crate) fn try_from<S>(state: S) -> Result<Self>
     where
         S: Serialize,
     {
@@ -52,12 +52,12 @@ impl System {
     }
 
     /// Get a reference to the inner system state as a [json::Value](`Value`)
-    pub fn inner_state(&self) -> &Value {
+    pub(crate) fn inner_state(&self) -> &Value {
         &self.state
     }
 
     /// Try to deserialize the inner system state into the desired type
-    pub fn state<S>(&self) -> Result<S>
+    pub(crate) fn state<S>(&self) -> Result<S>
     where
         S: DeserializeOwned,
     {
@@ -77,17 +77,17 @@ impl System {
     }
 
     /// Apply a JSON patch to the inner system state
-    pub fn patch(&mut self, changes: &[crate::json::PatchOperation]) -> Result<()> {
+    pub(crate) fn patch(&mut self, changes: &[crate::json::PatchOperation]) -> Result<()> {
         json_patch::patch(&mut self.state, changes).map_err(crate::error::Error::internal)
     }
 
     /// Update the system resources
-    pub fn set_resources(&mut self, resources: Resources) {
+    pub(crate) fn set_resources(&mut self, resources: Resources) {
         self.resources = Arc::new(resources);
     }
 
     /// Get a reference resource of type `<R>` from the system
-    pub fn resource<R>(&self) -> Option<Arc<R>>
+    pub(crate) fn resource<R>(&self) -> Option<Arc<R>>
     where
         R: Send + Sync + 'static,
     {
