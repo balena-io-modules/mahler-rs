@@ -121,7 +121,7 @@ impl Exception {
     }
 
     /// Get the operation assigned to the exception
-    pub fn operation(&self) -> &OperationMatcher {
+    pub(crate) fn operation(&self) -> &OperationMatcher {
         &self.operation
     }
 }
@@ -163,8 +163,8 @@ impl Ord for Exception {
 }
 
 macro_rules! define_exception {
-    ($func_name:ident, $operation:expr) => {
-        #[doc = concat!("Create a new `Exception` for the [`", stringify!($operation), "`] operation.")]
+    ($func_name:ident, $operation:expr, $doc:literal) => {
+        #[doc = $doc]
         pub fn $func_name<H, T>(handler: H) -> Exception
         where
             H: ExceptionHandler<T>,
@@ -174,7 +174,23 @@ macro_rules! define_exception {
     };
 }
 
-define_exception!(create, OperationMatcher::Create);
-define_exception!(update, OperationMatcher::Update);
-define_exception!(delete, OperationMatcher::Delete);
-define_exception!(any, OperationMatcher::Any);
+define_exception!(
+    create,
+    OperationMatcher::Create,
+    "Create a new `Exception` that applies when a value needs to be created at the exception path."
+);
+define_exception!(
+    update,
+    OperationMatcher::Update,
+    "Create a new `Exception` that applies when the value at the exception path needs to be updated."
+);
+define_exception!(
+    delete,
+    OperationMatcher::Delete,
+    "Create a new `Exception` that applies when the value at the exception path needs to be deleted."
+);
+define_exception!(
+    any,
+    OperationMatcher::Any,
+    "Create a new `Exception` that applies to any operation at the exception path."
+);

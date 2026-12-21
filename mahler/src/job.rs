@@ -31,7 +31,7 @@ impl Job {
     }
 
     /// Get the operation assigned to the job
-    pub fn operation(&self) -> &OperationMatcher {
+    pub(crate) fn operation(&self) -> &OperationMatcher {
         &self.operation
     }
 
@@ -68,8 +68,8 @@ impl Job {
 }
 
 macro_rules! define_job {
-    ($func_name:ident, $operation:expr) => {
-        #[doc = concat!("Create a new `Job` for the [`", stringify!($operation), "`] operation.")]
+    ($func_name:ident, $operation:expr, $doc:literal) => {
+        #[doc = $doc]
         pub fn $func_name<H, T, O>(handler: H) -> Job
         where
             H: Handler<T, O>,
@@ -79,11 +79,31 @@ macro_rules! define_job {
     };
 }
 
-define_job!(create, OperationMatcher::Create);
-define_job!(update, OperationMatcher::Update);
-define_job!(delete, OperationMatcher::Delete);
-define_job!(any, OperationMatcher::Any);
-define_job!(none, OperationMatcher::None);
+define_job!(
+    create,
+    OperationMatcher::Create,
+    "Create a new `Job` that applies when a value needs to be created at the job path."
+);
+define_job!(
+    update,
+    OperationMatcher::Update,
+    "Create a new `Job` that applies when the value at the job path needs to be updated."
+);
+define_job!(
+    delete,
+    OperationMatcher::Delete,
+    "Create a new `Job` that applies when the value at the job path needs to be deleted."
+);
+define_job!(
+    any,
+    OperationMatcher::Any,
+    "Create a new `Job` that applies to any operation at the job path."
+);
+define_job!(
+    none,
+    OperationMatcher::None,
+    "Create a new `Job` that the planner never selects, for use in methods or as a hook."
+);
 
 impl PartialEq for Job {
     fn eq(&self, other: &Self) -> bool {

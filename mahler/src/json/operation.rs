@@ -83,7 +83,7 @@ impl Ord for Operation {
 
 /// Allows to match a specific operation, any operation or none
 #[derive(PartialEq, PartialOrd, Eq, Ord, Debug, Clone)]
-pub enum OperationMatcher {
+pub(crate) enum OperationMatcher {
     /// Do not match any operation
     None,
     /// Match on any operation create/update/delete
@@ -100,11 +100,6 @@ pub enum OperationMatcher {
 }
 
 impl OperationMatcher {
-    /// Returns true if the matcher allows the given operation
-    pub fn matches(&self, operation: &Operation) -> bool {
-        self.matches_kind(operation.kind())
-    }
-
     pub(crate) fn matches_kind(&self, kind: OperationKind) -> bool {
         match self {
             OperationMatcher::None => false,

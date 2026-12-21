@@ -30,7 +30,7 @@ impl Ord for Path {
     }
 }
 impl Path {
-    pub fn new(pointer: &Pointer) -> Self {
+    pub(crate) fn new(pointer: &Pointer) -> Self {
         Self(pointer.to_buf())
     }
 
@@ -39,7 +39,8 @@ impl Path {
     /// # Panics
     ///
     /// This will panic if the string is not a valid path
-    pub fn from_static(s: &'static str) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_static(s: &'static str) -> Self {
         Path(Pointer::from_static(s).to_buf())
     }
 
@@ -48,10 +49,16 @@ impl Path {
         self.0.as_str()
     }
 
+    /// Return true if the path starts with the given pattern.
+    #[cfg(test)]
+    pub(crate) fn starts_with(&self, pat: &'static str) -> bool {
+        self.as_str().starts_with(pat)
+    }
+
     /// Returns true if this path is a prefix of the other path.
     /// A path is a prefix of another if all its tokens match the beginning of the other's tokens.
     /// For example, "/a" is a prefix of "/a/b", but "/a" is NOT a prefix of "/aa".
-    pub fn is_prefix_of(&self, other: &Path) -> bool {
+    pub(crate) fn is_prefix_of(&self, other: &Path) -> bool {
         other.0.starts_with(&self.0)
     }
 }
@@ -86,21 +93,17 @@ impl AsRef<Pointer> for Path {
     }
 }
 
-impl Deref for Path {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        self.as_str()
-    }
-}
-
 /// Structure to store path arguments that can be matched
 /// against a route
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub struct PathArgs(Vec<(Arc<str>, String)>);
+pub(crate) struct PathArgs(Vec<(Arc<str>, String)>);
 
 impl PathArgs {
-    pub fn insert(&mut self, key: impl AsRef<str>, value: impl Into<String>) -> Option<String> {
+    pub(crate) fn insert(
+        &mut self,
+        key: impl AsRef<str>,
+        value: impl Into<String>,
+    ) -> Option<String> {
         let existing = self.0.iter_mut().find(|(k, _)| k.as_ref() == key.as_ref());
         if let Some((_, v)) = existing {
             let old = v.clone();
@@ -112,12 +115,12 @@ impl PathArgs {
         None
     }
 
-    pub fn contains_key(&self, key: impl AsRef<str>) -> bool {
+    pub(crate) fn contains_key(&self, key: impl AsRef<str>) -> bool {
         self.0.iter().any(|(k, _)| k.as_ref() == key.as_ref())
     }
 
     /// Try to decode args assuming RFC 6901 JSON encoding
-    pub fn try_as_decoded(&self) -> Result<PathArgs, EncodingError> {
+    pub(crate) fn try_as_decoded(&self) -> Result<PathArgs, EncodingError> {
         let items: Result<Vec<(&str, String)>, EncodingError> = self
             .iter()
             .map(|(key, value)| {

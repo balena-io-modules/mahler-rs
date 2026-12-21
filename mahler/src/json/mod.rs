@@ -1,10 +1,14 @@
-//! JSON referencing and manipulation
+//! JSON state paths and operations
 
 mod operation;
 mod path;
 
-pub use json_patch::{AddOperation, Patch, PatchOperation, RemoveOperation, ReplaceOperation};
+pub(crate) use json_patch::{
+    AddOperation, Patch, PatchOperation, RemoveOperation, ReplaceOperation,
+};
 pub use serde_json::Value;
 
-pub use operation::*;
-pub use path::*;
+pub use operation::Operation;
+pub(crate) use operation::{OperationKind, OperationMatcher};
+pub use path::Path;
+pub(crate) use path::{children, PathArgs};
