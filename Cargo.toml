@@ -7,7 +7,7 @@ version = "0.28.0"
 edition = "2021"
 repository = "https://github.com/balena-io-modules/mahler-rs"
 license = "Apache-2.0"
-rust-version = "1.81"
+rust-version = "1.85"
 
 [workspace.dependencies]
 futures = "0.3.34"
