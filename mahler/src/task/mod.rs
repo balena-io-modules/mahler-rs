@@ -509,6 +509,34 @@ mod tests {
         counter
     }
 
+    fn remove_counter(counter: View<i32>) -> IO<Option<i32>> {
+        with_io(counter, |counter| async move {
+            // The IO operation still has access to the value before it is deleted
+            assert_eq!(*counter, 1);
+            Ok(counter)
+        })
+        .map(View::delete)
+    }
+
+    #[tokio::test]
+    async fn it_allows_changing_the_view_type_after_io() {
+        let state = MySystem {
+            counters: [("a".to_string(), 1), ("b".to_string(), 0)].into(),
+        };
+        let system = System::try_from(state).unwrap();
+        let task = remove_counter.into_task().with_path("/counters/a");
+        let expected = from_value::<Patch>(json!([
+          { "op": "remove", "path": "/counters/a" },
+        ]))
+        .unwrap();
+
+        assert_eq!(task.dry_run(&system).unwrap(), expected);
+        assert_eq!(
+            task.run(&system, Channel::default()).await.unwrap(),
+            expected
+        );
+    }
+
     #[tokio::test]
     async fn it_modifies_system_sub_elements() {
         let state = MySystem {

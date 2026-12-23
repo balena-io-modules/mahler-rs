@@ -8,9 +8,6 @@ use crate::extract::View;
 use crate::json::Patch;
 use crate::serde::Serialize;
 
-/// An opaque type wrapping the outcome of an IO operation
-pub struct Outcome<T, E>(Effect<View<T>, E>);
-
 /// A type representing a lazy I/O operation producing a value of type `T` or an error of type `E`.
 ///
 /// `IO<T, E>` represents an operation that:
@@ -56,16 +53,15 @@ pub struct Outcome<T, E>(Effect<View<T>, E>);
 ///     })
 /// }
 /// ```
-pub enum IO<T, E = Infallible> {
-    /// There is an IO result from the task
-    Result(Outcome<T, E>),
-    /// The task has terminated before the IO block
-    Aborted(String),
-}
+pub struct IO<T, E = Infallible>(Result<Effect<View<T>, E>, String>);
 
 impl<T, E> IO<T, E> {
+    /// Terminate the task before the IO block, with the given reason
+    ///
+    /// An aborted task is treated as not applicable by the planner. Prefer the
+    /// [`enforce!`](crate::task::enforce) macro to abort on a condition.
     pub fn abort(msg: impl Into<String>) -> Self {
-        IO::Aborted(msg.into())
+        IO(Err(msg.into()))
     }
 }
 
@@ -74,7 +70,9 @@ impl<T: Send + 'static, E: Send + 'static> IO<T, E> {
     ///
     /// Applies a function over both the pure and effectful parts of the type.
     ///
-    /// The function receives a [View](`crate::extract::View`) as input
+    /// The function receives a [View](`crate::extract::View`) as input and may return a view of
+    /// a different type, e.g. to [delete](`crate::extract::View::delete`) the value after the IO
+    /// operation has used it.
     ///
     /// # Examples
     ///
@@ -90,22 +88,32 @@ impl<T: Send + 'static, E: Send + 'static> IO<T, E> {
     ///         counter
     ///     })
     /// }
+    ///
+    /// struct Container {
+    ///     id: String,
+    /// }
+    ///
+    /// fn remove_container(container: View<Container>) -> IO<Option<Container>> {
+    ///     with_io(container, |container| async move {
+    ///         // remove the container identified by container.id
+    ///         Ok(container)
+    ///     })
+    ///     .map(View::delete)
+    /// }
     /// ```
-    pub fn map<F>(self, fu: F) -> Self
+    pub fn map<U, F>(self, fu: F) -> IO<U, E>
     where
-        F: FnOnce(View<T>) -> View<T> + Send + 'static,
+        U: Send + 'static,
+        F: FnOnce(View<T>) -> View<U> + Send + 'static,
     {
-        use IO::*;
-        match self {
-            Result(Outcome(eff)) => Result(Outcome(eff.map(fu))),
-            Aborted(..) => self,
-        }
+        IO(self.0.map(|eff| eff.map(fu)))
     }
 
     /// Chain a fallible operation that can transform the value or produce an error.
     ///
     /// Similar to `map`, but the transformation function can fail. If the function
-    /// returns an `Err`, the entire IO operation fails with that error.
+    /// returns an `Err`, the entire IO operation fails with that error. As with `map`, the
+    /// function may return a view of a different type.
     ///
     /// # Examples
     ///
@@ -124,15 +132,12 @@ impl<T: Send + 'static, E: Send + 'static> IO<T, E> {
     ///     })
     /// }
     /// ```
-    pub fn and_then<F>(self, fu: F) -> Self
+    pub fn and_then<U, F>(self, fu: F) -> IO<U, E>
     where
-        F: FnOnce(View<T>) -> Result<View<T>, E> + Send + 'static,
+        U: Send + 'static,
+        F: FnOnce(View<T>) -> Result<View<U>, E> + Send + 'static,
     {
-        use IO::*;
-        match self {
-            Result(Outcome(eff)) => Result(Outcome(eff.and_then(fu))),
-            Aborted(..) => self,
-        }
+        IO(self.0.map(|eff| eff.and_then(fu)))
     }
 
     /// Transform the error type of this IO operation.
@@ -162,11 +167,7 @@ impl<T: Send + 'static, E: Send + 'static> IO<T, E> {
         E1: Send + 'static,
         F: FnOnce(E) -> E1 + Send + 'static,
     {
-        use IO::*;
-        match self {
-            Result(Outcome(eff)) => Result(Outcome(eff.map_err(fe))),
-            Aborted(msg) => Aborted(msg),
-        }
+        IO(self.0.map(|eff| eff.map_err(fe)))
     }
 }
 
@@ -181,12 +182,11 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     fn from(io: IO<T, E>) -> Self {
-        use IO::*;
-        match io {
-            Result(Outcome(eff)) => eff
+        match io.0 {
+            Ok(eff) => eff
                 .map_err(Error::runtime)
                 .and_then(|view| view.into_result()),
-            Aborted(msg) => Effect::from_error(Error::new(ErrorKind::ConditionNotMet, msg)),
+            Err(msg) => Effect::from_error(Error::new(ErrorKind::ConditionNotMet, msg)),
         }
     }
 }
@@ -244,13 +244,13 @@ where
     F: FnOnce(View<T>) -> Res + Send + 'static,
     Res: Future<Output = Result<View<T>, E>> + Send + 'static,
 {
-    IO::Result(Outcome(Effect::of(pure).with_io(io)))
+    IO(Ok(Effect::of(pure).with_io(io)))
 }
 
 /// Enforces a condition and returns early with an aborted IO if the condition is false.
 ///
 /// This macro is similar to `assert!` but instead of panicking, it returns an
-/// [`IO::Aborted`] with a formatted error message.
+/// aborted [`IO`] (see [`IO::abort`]) with a formatted error message.
 ///
 /// # Examples
 ///
