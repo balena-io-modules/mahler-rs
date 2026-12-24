@@ -128,6 +128,34 @@ fn validate_enum_variants(data_enum: &syn::DataEnum) -> Result<()> {
     Ok(())
 }
 
+/// Reject `#[serde(...)]` attributes on the type, its fields or its variants
+///
+/// The serde impls of the type and of its target are generated separately, and user serde
+/// attributes cannot be applied to both consistently: e.g. a `with` module written for a field's
+/// type does not apply to the field's target type. If the attributes reached only one side, the
+/// JSON of the state and the target would diverge. The compiler only accepts these attributes
+/// when another derive on the type, such as `schemars::JsonSchema`, registers them.
+fn reject_serde_attributes(input: &DeriveInput) -> Result<()> {
+    // `Box<dyn Iterator>` unifies the different iterator types returned by each match arm
+    let nested: Box<dyn Iterator<Item = &Attribute>> = match &input.data {
+        Data::Struct(data_struct) => Box::new(data_struct.fields.iter().flat_map(|f| &f.attrs)),
+        Data::Enum(data_enum) => Box::new(data_enum.variants.iter().flat_map(|v| &v.attrs)),
+        Data::Union(_) => Box::new(std::iter::empty()),
+    };
+    match input
+        .attrs
+        .iter()
+        .chain(nested)
+        .find(|attr| attr.path().is_ident("serde"))
+    {
+        Some(attr) => Err(Error::new_spanned(
+            attr,
+            "serde attributes are not supported on #[derive(State)] types, as they cannot be applied consistently to the type and its target",
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Check if a type is Option<T>
 fn is_option_type(ty: &syn::Type) -> bool {
     last_type_ident(ty).is_some_and(|ident| ident == "Option")
@@ -226,6 +254,8 @@ fn generate_target_derives(
 // ============================================================================
 
 fn expand_state_derive(input: DeriveInput) -> Result<TokenStream> {
+    reject_serde_attributes(&input)?;
+
     let struct_name = &input.ident;
     let target_name = format_ident!("{}Target", struct_name);
     let visibility = &input.vis;
@@ -374,6 +404,9 @@ fn expand_state_derive(input: DeriveInput) -> Result<TokenStream> {
 ///   one field (newtype pattern).
 /// - **Enums**: Only enums with unit variants (no fields) are supported. Enums with data
 ///   in variants are not allowed.
+/// - **Serde attributes**: `#[serde(...)]` is rejected on the type, its fields and its variants,
+///   even when another derive (e.g. `schemars::JsonSchema`) registers it, since it cannot be
+///   applied consistently to both the type and its target.
 ///
 /// # Attributes
 ///
@@ -447,4 +480,97 @@ fn expand_state_derive(input: DeriveInput) -> Result<TokenStream> {
 pub fn derive_state(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_state_derive(input).unwrap_or_else(|err| err.to_compile_error().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+
+    fn assert_rejected(input: DeriveInput) {
+        let err = reject_serde_attributes(&input).expect_err("serde attribute should be rejected");
+        assert!(err
+            .to_string()
+            .contains("serde attributes are not supported"));
+    }
+
+    #[test]
+    fn rejects_container_serde_attribute() {
+        assert_rejected(parse_quote! {
+            #[serde(rename_all = "camelCase")]
+            struct Service { container_name: String }
+        });
+    }
+
+    #[test]
+    fn rejects_named_field_serde_attribute() {
+        assert_rejected(parse_quote! {
+            struct Service {
+                #[serde(rename = "containerName")]
+                container_name: String,
+            }
+        });
+    }
+
+    #[test]
+    fn rejects_internal_field_serde_attribute() {
+        assert_rejected(parse_quote! {
+            struct Service {
+                #[mahler(internal)]
+                #[serde(default)]
+                container_id: Option<String>,
+            }
+        });
+    }
+
+    #[test]
+    fn rejects_newtype_field_serde_attribute() {
+        assert_rejected(parse_quote! {
+            struct Id(#[serde(with = "id_format")] u64);
+        });
+    }
+
+    #[test]
+    fn rejects_enum_container_serde_attribute() {
+        assert_rejected(parse_quote! {
+            #[serde(rename_all = "lowercase")]
+            enum Status { Running, Stopped }
+        });
+    }
+
+    #[test]
+    fn rejects_enum_variant_serde_attribute() {
+        assert_rejected(parse_quote! {
+            enum Status {
+                #[serde(rename = "up")]
+                Running,
+                Stopped,
+            }
+        });
+    }
+
+    #[test]
+    fn rejects_serde_attribute_in_expansion() {
+        let input: DeriveInput = parse_quote! {
+            #[serde(rename_all = "camelCase")]
+            struct Service { container_name: String }
+        };
+        assert!(expand_state_derive(input).is_err());
+    }
+
+    #[test]
+    fn accepts_non_serde_attributes() {
+        let input: DeriveInput = parse_quote! {
+            /// Docs are kept
+            #[mahler(derive(PartialEq))]
+            #[schemars(description = "a service")]
+            struct Service {
+                #[schemars(length(min = 1))]
+                name: String,
+                #[mahler(internal)]
+                container_id: Option<String>,
+            }
+        };
+        assert!(reject_serde_attributes(&input).is_ok());
+    }
 }
