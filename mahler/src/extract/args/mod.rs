@@ -2,11 +2,10 @@ use std::ops::Deref;
 
 use crate::error::{Error, ErrorKind};
 use crate::result::Result;
-use crate::runtime::{Channel, Context, FromContext, FromSystem, System};
+use crate::runtime::{Context, FromContext};
 use crate::serde::de::DeserializeOwned;
 
 mod de;
-mod error;
 
 #[derive(Debug)]
 /// Extracts arguments from the Task path and parses them using
@@ -54,12 +53,6 @@ impl<T: DeserializeOwned + Send> FromContext for Args<T> {
     }
 }
 
-impl<T: DeserializeOwned + Send> FromSystem for Args<T> {
-    fn from_system(_: &System, context: &Context, _: &Channel) -> Result<Self> {
-        Self::from_context(context)
-    }
-}
-
 impl<S> Deref for Args<S> {
     type Target = S;
 
@@ -71,6 +64,7 @@ impl<S> Deref for Args<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{FromSystem, System};
     use crate::state::State;
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
@@ -95,12 +89,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let Args(name): Args<String> = Args::from_system(
-            &system,
-            &Context::new().with_arg("name", "one"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let Args(name): Args<String> =
+            Args::from_system(&system, &Context::new().with_arg("name", "one")).unwrap();
 
         assert_eq!(name, "one");
     }
@@ -120,7 +110,6 @@ mod tests {
             &Context::new()
                 .with_arg("first", "one")
                 .with_arg("second", "two"),
-            &Channel::detached(),
         )
         .unwrap();
 
@@ -143,7 +132,6 @@ mod tests {
             &Context::new()
                 .with_arg("first", "one")
                 .with_arg("second", "two"),
-            &Channel::detached(),
         )
         .unwrap();
 

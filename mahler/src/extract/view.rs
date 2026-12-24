@@ -3,7 +3,7 @@ use json_patch::{
     ReplaceOperation, TestOperation,
 };
 use jsonptr::resolve::ResolveError;
-use jsonptr::PointerBuf;
+use jsonptr::Pointer;
 use serde_json::Value;
 use std::ops::{Deref, DerefMut};
 
@@ -15,48 +15,18 @@ use crate::serde::{de::DeserializeOwned, Serialize};
 use crate::task::IntoResult;
 
 /// Prepend the given pointer to every operation in the Patch
-fn prepend_path(pointer: PointerBuf, patch: Patch) -> Patch {
-    let Patch(changes) = patch;
-    let changes = changes
-        .into_iter()
-        .map(|op| match op {
-            PatchOperation::Replace(ReplaceOperation { path, value }) => {
-                PatchOperation::Replace(ReplaceOperation {
-                    path: pointer.concat(&path),
-                    value,
-                })
-            }
-            PatchOperation::Remove(RemoveOperation { path }) => {
-                PatchOperation::Remove(RemoveOperation {
-                    path: pointer.concat(&path),
-                })
-            }
-            PatchOperation::Add(AddOperation { path, value }) => {
-                PatchOperation::Add(AddOperation {
-                    path: pointer.concat(&path),
-                    value,
-                })
-            }
-            PatchOperation::Move(MoveOperation { from, path }) => {
-                PatchOperation::Move(MoveOperation {
-                    from,
-                    path: pointer.concat(&path),
-                })
-            }
-            PatchOperation::Copy(CopyOperation { from, path }) => {
-                PatchOperation::Copy(CopyOperation {
-                    from,
-                    path: pointer.concat(&path),
-                })
-            }
-            PatchOperation::Test(TestOperation { path, value }) => {
-                PatchOperation::Test(TestOperation {
-                    path: pointer.concat(&path),
-                    value,
-                })
-            }
-        })
-        .collect::<Vec<PatchOperation>>();
+fn prepend_path(pointer: &Pointer, Patch(mut changes): Patch) -> Patch {
+    for op in changes.iter_mut() {
+        let path = match op {
+            PatchOperation::Add(AddOperation { path, .. })
+            | PatchOperation::Remove(RemoveOperation { path })
+            | PatchOperation::Replace(ReplaceOperation { path, .. })
+            | PatchOperation::Move(MoveOperation { path, .. })
+            | PatchOperation::Copy(CopyOperation { path, .. })
+            | PatchOperation::Test(TestOperation { path, .. }) => path,
+        };
+        *path = pointer.concat(path);
+    }
     Patch(changes)
 }
 
@@ -139,22 +109,39 @@ impl<T> View<T> {
         }
     }
 
-    fn create_patch(&self, after: Value) -> Patch
+    fn create_patch(&self, after: Value) -> Patch {
+        let path = self.path.as_ref();
+        match (&self.initial, after) {
+            (Value::Null, Value::Null) => Patch(vec![]),
+            (Value::Null, value) => Patch(vec![PatchOperation::Add(AddOperation {
+                path: path.to_buf(),
+                value,
+            })]),
+            (_, Value::Null) => Patch(vec![PatchOperation::Remove(RemoveOperation {
+                path: path.to_buf(),
+            })]),
+            (before, after) => prepend_path(path, diff(before, &after)),
+        }
+    }
+
+    /// Send the changes to the view to the worker, optionally updating the rollback point
+    async fn sync(&mut self, commit: bool) -> Result<()>
     where
         T: Serialize,
     {
-        let path: PointerBuf = self.path.clone().into();
-        let before = &self.initial;
-
-        match (before, after) {
-            (&Value::Null, Value::Null) => Patch(vec![]),
-            (&Value::Null, after) => Patch(vec![PatchOperation::Add(AddOperation {
-                path,
-                value: after,
-            })]),
-            (_, Value::Null) => Patch(vec![PatchOperation::Remove(RemoveOperation { path })]),
-            (before, after) => prepend_path(path, diff(before, &after)),
+        // Update the view only if the channel is connected
+        if self.channel.is_detached() {
+            return Ok(());
         }
+
+        let after = serde_json::to_value(&self.state)?;
+        let changes = self.create_patch(after.clone());
+        let checkpoint = commit.then(|| after.clone());
+
+        // Send the changes and wait for acknowledgement
+        self.channel.send(changes, checkpoint).await?;
+        self.initial = after;
+        Ok(())
     }
 
     /// Flush the changes to the view back to the worker
@@ -204,23 +191,7 @@ impl<T> View<T> {
     where
         T: Serialize,
     {
-        // Update the view only if the channel is connected
-        if !self.channel.is_detached() {
-            // An error should be rare
-            // https://docs.rs/serde_json/latest/serde_json/fn.to_value.html#errors
-            let after = serde_json::to_value(&self.state)?;
-
-            // Create a patch from the initial state
-            let changes = self.create_patch(after.clone());
-
-            // Send the changes and wait for acknowledgement
-            self.channel.send(changes).await?;
-
-            // Update initial to match the current state
-            self.initial = after;
-        }
-
-        Ok(())
+        self.sync(false).await
     }
 
     /// Commit the current state changes, updating the rollback point.
@@ -240,13 +211,7 @@ impl<T> View<T> {
     where
         T: Serialize,
     {
-        if !self.channel.is_detached() {
-            let after = serde_json::to_value(&self.state)?;
-            let changes = self.create_patch(after.clone());
-            self.initial = after.clone();
-            self.channel.send_and_commit(changes, after).await?;
-        }
-        Ok(())
+        self.sync(true).await
     }
 
     /// Delete the value at the path pointed by the view.
@@ -292,7 +257,7 @@ impl<T> View<Option<T>> {
 }
 
 impl<T: DeserializeOwned> FromSystem for View<T> {
-    fn from_system(system: &System, context: &Context, channel: &Channel) -> Result<Self> {
+    fn from_system(system: &System, context: &Context) -> Result<Self> {
         let pointer = context.path.as_ref();
         let root = system.inner_state();
 
@@ -315,38 +280,22 @@ impl<T: DeserializeOwned> FromSystem for View<T> {
         // At this point we assume that if the pointer cannot be
         // resolved is because the value does not exist yet unless
         // the parent is a scalar
-        let (state, initial): (T, Value) = match pointer.resolve(root) {
-            Ok(value) => (
-                serde_json::from_value::<T>(value.clone())
-                    .map_err(|e| Error::new(ErrorKind::CannotDeserializeArg, e))?,
-                value.clone(),
-            ),
-            Err(e) => match e {
-                ResolveError::NotFound { .. } => (
-                    // if the value does not exist, see if we can deserialize null into the type
-                    serde_json::from_value::<T>(Value::Null)
-                        .map_err(|e| Error::new(ErrorKind::CannotDeserializeArg, e))?,
-                    Value::Null,
-                ),
-                ResolveError::OutOfBounds { .. } => (
-                    // the value may be a new index in an array, try to deserialize null
-                    serde_json::from_value::<T>(Value::Null)
-                        .map_err(|e| Error::new(ErrorKind::CannotDeserializeArg, e))?,
-                    Value::Null,
-                ),
-                _ => {
-                    // The remaining errors are Unreachable and FailedToParse index
-                    // both of which mean the user given route is invalid
-                    return Err(Error::internal(e));
-                }
-            },
+        let initial = match pointer.resolve(root) {
+            Ok(value) => value,
+            // the value does not exist yet or is a new index in an array,
+            // see if we can deserialize null into the type
+            Err(ResolveError::NotFound { .. } | ResolveError::OutOfBounds { .. }) => &Value::Null,
+            // The remaining errors are Unreachable and FailedToParse index
+            // both of which mean the user given route is invalid
+            Err(e) => return Err(Error::internal(e)),
         };
+        let state = super::deserialize(initial)?;
 
         Ok(View::new(
-            initial,
+            initial.clone(),
             state,
             context.path.clone(),
-            channel.clone(),
+            context.channel().clone(),
         ))
     }
 }
@@ -369,9 +318,7 @@ impl<T: Serialize> IntoResult<Patch> for View<T> {
     fn into_result(self) -> Result<Patch> {
         // An error here should be rare
         let after = serde_json::to_value(&self.state).map_err(Error::internal)?;
-        let patch = self.create_patch(after);
-
-        Ok(patch)
+        Ok(self.create_patch(after))
     }
 }
 
@@ -380,7 +327,6 @@ mod tests {
     use super::*;
     use crate::runtime::System;
     use crate::state::State;
-    use crate::system_ext::SystemExt;
 
     use json_patch::Patch;
     use pretty_assertions::assert_eq;
@@ -416,12 +362,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<i32>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/one"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<i32>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/one")).unwrap();
 
         assert_eq!(view.as_ref(), Some(&1));
 
@@ -452,16 +394,13 @@ mod tests {
 
         assert!(View::<Option<i32>>::from_system(
             &system,
-            &Context::new().with_path("/numbers/one/two"),
-            &Channel::detached()
+            &Context::new().with_path("/numbers/one/two")
         )
         .is_err());
-        assert!(View::<Option<i32>>::from_system(
-            &system,
-            &Context::new().with_path("/none/two"),
-            &Channel::detached(),
-        )
-        .is_err());
+        assert!(
+            View::<Option<i32>>::from_system(&system, &Context::new().with_path("/none/two"))
+                .is_err()
+        );
     }
 
     #[test]
@@ -474,12 +413,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<i32>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/three"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<i32>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/three")).unwrap();
 
         assert_eq!(view.as_ref(), None);
 
@@ -506,12 +441,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<i32> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/two"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<i32> =
+            View::from_system(&system, &Context::new().with_path("/numbers/two")).unwrap();
         *view = 3;
 
         // Get the list changes to the view
@@ -535,18 +466,12 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        assert!(View::<i32>::from_system(
-            &system,
-            &Context::new().with_path("/numbers/three"),
-            &Channel::detached(),
-        )
-        .is_err());
-        assert!(View::<i32>::from_system(
-            &system,
-            &Context::new().with_path("/none/three"),
-            &Channel::detached(),
-        )
-        .is_err());
+        assert!(
+            View::<i32>::from_system(&system, &Context::new().with_path("/numbers/three")).is_err()
+        );
+        assert!(
+            View::<i32>::from_system(&system, &Context::new().with_path("/none/three")).is_err()
+        );
     }
 
     #[test]
@@ -559,12 +484,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<i32>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/three"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<i32>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/three")).unwrap();
 
         assert_eq!(view.as_ref(), None);
 
@@ -592,12 +513,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let view: View<Option<i32>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/three"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let view: View<Option<i32>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/three")).unwrap();
 
         assert_eq!(view.as_ref(), None);
 
@@ -626,12 +543,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<i32>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/one"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<i32>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/one")).unwrap();
 
         // Delete the value
         view.take();
@@ -655,12 +568,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<String>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/1"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<String>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/1")).unwrap();
 
         assert_eq!(view.as_ref(), Some(&"two".to_string()));
 
@@ -686,12 +595,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<String>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/2"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<String>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/2")).unwrap();
 
         assert_eq!(view.as_ref(), None);
         view.replace("three".into());
@@ -715,12 +620,8 @@ mod tests {
 
         let mut system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<String>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/1"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<String>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/1")).unwrap();
 
         // Remove the second element
         view.take();
@@ -751,12 +652,8 @@ mod tests {
 
         let system = System::try_from(state).unwrap();
 
-        let mut view: View<Option<String>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers/2"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Option<String>> =
+            View::from_system(&system, &Context::new().with_path("/numbers/2")).unwrap();
 
         // Remove the third element
         view.take();
@@ -779,12 +676,8 @@ mod tests {
         })
         .unwrap();
 
-        let mut view: View<Vec<String>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Vec<String>> =
+            View::from_system(&system, &Context::new().with_path("/numbers")).unwrap();
 
         view.push("one".into());
 
@@ -828,8 +721,13 @@ mod tests {
             }
         });
 
-        let mut view: View<Vec<String>> =
-            View::from_system(&system, &Context::new().with_path("/numbers"), &channel).unwrap();
+        let mut view: View<Vec<String>> = View::from_system(
+            &system,
+            &Context::new()
+                .with_path("/numbers")
+                .with_channel(channel.clone()),
+        )
+        .unwrap();
 
         view.push("one".into());
         view.flush().await.unwrap();
@@ -887,8 +785,13 @@ mod tests {
             }
         });
 
-        let mut view: View<Vec<String>> =
-            View::from_system(&system, &Context::new().with_path("/numbers"), &channel).unwrap();
+        let mut view: View<Vec<String>> = View::from_system(
+            &system,
+            &Context::new()
+                .with_path("/numbers")
+                .with_channel(channel.clone()),
+        )
+        .unwrap();
 
         // Push items one at a time with flushes
         for i in 0..3 {
@@ -943,9 +846,13 @@ mod tests {
             }
         });
 
-        let mut view: View<Option<i32>> =
-            View::from_system(&system, &Context::new().with_path("/numbers/new"), &channel)
-                .unwrap();
+        let mut view: View<Option<i32>> = View::from_system(
+            &system,
+            &Context::new()
+                .with_path("/numbers/new")
+                .with_channel(channel.clone()),
+        )
+        .unwrap();
 
         // Create a new value
         view.replace(42);
@@ -1002,8 +909,9 @@ mod tests {
 
         let mut view: View<Option<i32>> = View::from_system(
             &system,
-            &Context::new().with_path("/numbers/to_delete"),
-            &channel,
+            &Context::new()
+                .with_path("/numbers/to_delete")
+                .with_channel(channel.clone()),
         )
         .unwrap();
 
@@ -1043,12 +951,8 @@ mod tests {
         })
         .unwrap();
 
-        let mut view: View<Vec<i32>> = View::from_system(
-            &system,
-            &Context::new().with_path("/numbers"),
-            &Channel::detached(),
-        )
-        .unwrap();
+        let mut view: View<Vec<i32>> =
+            View::from_system(&system, &Context::new().with_path("/numbers")).unwrap();
 
         view.push(10);
 
@@ -1092,8 +996,13 @@ mod tests {
             }
         });
 
-        let mut view: View<Vec<i32>> =
-            View::from_system(&system, &Context::new().with_path("/numbers"), &channel).unwrap();
+        let mut view: View<Vec<i32>> = View::from_system(
+            &system,
+            &Context::new()
+                .with_path("/numbers")
+                .with_channel(channel.clone()),
+        )
+        .unwrap();
 
         view.push(10);
         view.commit().await.unwrap();
@@ -1151,9 +1060,13 @@ mod tests {
             }
         });
 
-        let mut view: View<Option<i32>> =
-            View::from_system(&system, &Context::new().with_path("/numbers/new"), &channel)
-                .unwrap();
+        let mut view: View<Option<i32>> = View::from_system(
+            &system,
+            &Context::new()
+                .with_path("/numbers/new")
+                .with_channel(channel.clone()),
+        )
+        .unwrap();
 
         view.replace(42);
         view.commit().await.unwrap();

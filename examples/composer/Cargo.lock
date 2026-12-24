@@ -40,17 +40,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-trait"
-version = "0.1.92"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.9",
-]
-
-[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -510,38 +499,25 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "mahler"
-version = "0.27.2"
+version = "0.28.0"
 dependencies = [
  "async-stream",
- "async-trait",
+ "futures",
  "json-patch",
  "jsonptr",
- "mahler-core",
  "mahler-derive",
  "matchit",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tracing",
 ]
 
 [[package]]
-name = "mahler-core"
-version = "0.27.2"
-dependencies = [
- "async-trait",
- "futures",
- "json-patch",
- "jsonptr",
- "matchit",
- "serde_core",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "mahler-derive"
-version = "0.27.2"
+version = "0.28.0"
 dependencies = [
  "proc-macro2",
  "quote",

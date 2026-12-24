@@ -1,11 +1,15 @@
 //! Directed Acyclic Graph implementation and methods
 
-use async_trait::async_trait;
 use std::fmt;
 use std::ops::Add;
 
 use crate::error::AggregateError;
-use crate::sync::{Interrupt, Reader, Sender};
+use std::future::Future;
+
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+
+use crate::sync::Sender;
 
 /// A node in the graph
 #[derive(Clone, PartialEq, Eq)]
@@ -470,7 +474,7 @@ fn fmt_seq<T: fmt::Display>(
 #[macro_export]
 macro_rules! seq {
     ($($value:expr),* $(,)?) => {
-        Dag::seq([$($value),*])
+        $crate::dag::Dag::seq([$($value),*])
     };
 }
 
@@ -488,7 +492,7 @@ macro_rules! seq {
 #[macro_export]
 macro_rules! dag {
     ($($branch:expr),* $(,)?) => {
-        Dag::new([$($branch),*])
+        $crate::dag::Dag::new([$($branch),*])
     };
 }
 
@@ -504,14 +508,16 @@ macro_rules! dag {
 macro_rules! par {
     // If the input is a list of values (strings, etc.), convert each to a single-element Dag
     ($($value:expr),* $(,)?) => {
-        Dag::new([
-            $(Dag::seq([$value])),*
+        $crate::dag::Dag::new([
+            $($crate::dag::Dag::seq([$value])),*
         ])
     }
 }
 
+pub use crate::{dag, par, seq};
+
 /// DAG execution status
-pub enum ExecutionStatus {
+pub(crate) enum ExecutionStatus {
     /// All tasks in the DAG were executed
     Completed,
 
@@ -522,8 +528,7 @@ pub enum ExecutionStatus {
 /// Utility trait for executable DAGs
 ///
 /// Workflow items implementing this trait can be executed as part of a DAG (workflow) execution.
-#[async_trait]
-pub trait Task {
+pub(crate) trait Task {
     /// The input type for the Task
     type Input;
 
@@ -531,11 +536,11 @@ pub trait Task {
     type Changes;
     type Error;
 
-    async fn run(
+    fn run(
         &self,
         input: &Self::Input,
         channel: &Sender<Self::Changes>,
-    ) -> Result<Self::Changes, Self::Error>;
+    ) -> impl Future<Output = Result<Self::Changes, Self::Error>> + Send;
 }
 
 enum ExecError<E> {
@@ -549,16 +554,16 @@ enum ExecError<E> {
 /// continues past the fork.
 async fn exec_seq<T>(
     dag: &Dag<T>,
-    input: &Reader<T::Input>,
+    input: &RwLock<T::Input>,
     channel: &Sender<T::Changes>,
-    interrupt: &Interrupt,
+    interrupt: &CancellationToken,
 ) -> Result<(), ExecError<T::Error>>
 where
     T: Task,
     T::Input: Clone,
 {
     for node in &dag.0 {
-        if interrupt.is_set() {
+        if interrupt.is_cancelled() {
             return Err(ExecError::Interrupted);
         }
 
@@ -574,7 +579,7 @@ where
                 // of problems in the future
                 // See: https://docs.rs/tokio/latest/tokio/macro.select.html#cancellation-safety
                 let result = tokio::select! {
-                    _ = interrupt.wait() => return Err(ExecError::Interrupted),
+                    _ = interrupt.cancelled() => return Err(ExecError::Interrupted),
                     result = value.run(&state, channel) => result,
                 };
 
@@ -619,31 +624,26 @@ where
     Ok(())
 }
 
-impl<T> Dag<T>
+/// Run the DAG
+pub(crate) async fn execute<T>(
+    dag: &Dag<T>,
+    input: &RwLock<T::Input>,
+    channel: Sender<T::Changes>,
+    interrupt: CancellationToken,
+) -> Result<ExecutionStatus, AggregateError<T::Error>>
 where
     T: Task,
     T::Input: Clone,
 {
-    /// Run the DAG
-    ///
-    /// This is only available for DAG items that implement Task
-    pub async fn execute(
-        self,
-        input: &Reader<T::Input>,
-        channel: Sender<T::Changes>,
-        interrupt: Interrupt,
-    ) -> Result<ExecutionStatus, AggregateError<T::Error>> {
-        match exec_seq(&self, input, &channel, &interrupt).await {
-            Ok(()) => Ok(ExecutionStatus::Completed),
-            Err(ExecError::Interrupted) => Ok(ExecutionStatus::Interrupted),
-            Err(ExecError::Failure(errors)) => Err(AggregateError(errors)),
-        }
+    match exec_seq(dag, input, &channel, &interrupt).await {
+        Ok(()) => Ok(ExecutionStatus::Completed),
+        Err(ExecError::Interrupted) => Ok(ExecutionStatus::Interrupted),
+        Err(ExecError::Failure(errors)) => Err(AggregateError(errors)),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use async_trait::async_trait;
     use dedent::dedent;
     use pretty_assertions::{assert_eq, assert_str_eq};
     use std::{
@@ -653,7 +653,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::sync::{channel, rw_lock};
+    use crate::sync::channel;
 
     #[test]
     fn test_empty_dag() {
@@ -1013,8 +1013,6 @@ mod tests {
     async fn it_executes_simple_dag() {
         #[derive(Clone)]
         struct DummyTask;
-
-        #[async_trait]
         impl Task for DummyTask {
             type Input = ();
             type Changes = ();
@@ -1030,9 +1028,9 @@ mod tests {
         }
 
         let dag: Dag<DummyTask> = seq!(DummyTask, DummyTask, DummyTask);
-        let (reader, _writer) = rw_lock(());
+        let reader = RwLock::new(());
         let (tx, mut rx) = channel(10);
-        let sigint = Interrupt::new();
+        let sigint = CancellationToken::new();
 
         let count_atomic = Arc::new(AtomicUsize::new(0));
         let counter = count_atomic.clone();
@@ -1044,7 +1042,7 @@ mod tests {
             }
         });
 
-        let result = dag.execute(&reader, tx, sigint).await;
+        let result = execute(&dag, &reader, tx, sigint).await;
         assert!(matches!(result, Ok(ExecutionStatus::Completed)));
         assert_eq!(count_atomic.load(Ordering::Relaxed), 3);
     }
@@ -1054,8 +1052,6 @@ mod tests {
         pub name: &'static str,
         pub delay_ms: u64,
     }
-
-    #[async_trait]
     impl Task for SleepyTask {
         type Input = ();
         type Changes = &'static str;
@@ -1088,9 +1084,9 @@ mod tests {
 
         let dag: Dag<SleepyTask> = dag!(seq!(task_a), seq!(task_b)) + seq!(task_c);
 
-        let (input, _writer) = rw_lock(());
+        let input = RwLock::new(());
         let (tx, mut rx) = channel::<&'static str>(10);
-        let sigint = Interrupt::new();
+        let sigint = CancellationToken::new();
 
         let start = Instant::now();
 
@@ -1107,7 +1103,7 @@ mod tests {
             });
         }
 
-        let exec_result = dag.execute(&input, tx, sigint).await;
+        let exec_result = execute(&dag, &input, tx, sigint).await;
         let elapsed = start.elapsed();
         assert!(matches!(exec_result, Ok(ExecutionStatus::Completed)));
 
@@ -1138,9 +1134,9 @@ mod tests {
             }
         );
 
-        let (input, _writer) = rw_lock(());
+        let input = RwLock::new(());
         let (tx, mut rx) = channel::<&'static str>(10);
-        let interrupt = Interrupt::new();
+        let interrupt = CancellationToken::new();
 
         let interrupt_clone = interrupt.clone();
 
@@ -1160,10 +1156,10 @@ mod tests {
         // Set interrupt after 50ms
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            interrupt_clone.trigger();
+            interrupt_clone.cancel();
         });
 
-        let exec_result = dag.execute(&input, tx, interrupt).await;
+        let exec_result = execute(&dag, &input, tx, interrupt).await;
 
         assert!(matches!(exec_result, Ok(ExecutionStatus::Interrupted)));
 
@@ -1180,8 +1176,6 @@ mod tests {
         name: &'static str,
         fail: bool,
     }
-
-    #[async_trait]
     impl Task for MaybeFailTask {
         type Input = ();
         type Changes = &'static str;
@@ -1233,9 +1227,9 @@ mod tests {
             fail: false
         });
 
-        let (input, _writer) = rw_lock(());
+        let input = RwLock::new(());
         let (tx, mut rx) = channel::<&'static str>(10);
-        let interrupt = Interrupt::new();
+        let interrupt = CancellationToken::new();
 
         // Collect all results
         let results = Arc::new(tokio::sync::RwLock::new(Vec::new()));
@@ -1250,7 +1244,7 @@ mod tests {
             });
         }
 
-        let exec_result = dag.execute(&input, tx, interrupt).await;
+        let exec_result = execute(&dag, &input, tx, interrupt).await;
 
         assert!(exec_result.is_err(), "Expected execution to fail on error");
 

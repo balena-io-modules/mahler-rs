@@ -1,3 +1,5 @@
+//! Channel with acknowledged message delivery
+
 use std::fmt;
 use tokio::sync::{mpsc, oneshot};
 
@@ -8,11 +10,12 @@ pub struct WithAck<T> {
 }
 
 impl<T> WithAck<T> {
-    /// Manually acknowledge the message
-    pub fn ack(mut self) {
-        if let Some(ack) = self.ack.take() {
-            let _ = ack.send(());
-        }
+    /// Acknowledge the message, releasing the sender.
+    ///
+    /// Equivalent to dropping the message; use it to release the sender
+    /// before the end of the current scope.
+    pub fn ack(self) {
+        // the acknowledgement is sent on drop
     }
 }
 
@@ -40,10 +43,6 @@ impl<T> Clone for Sender<T> {
 }
 
 impl<T> Sender<T> {
-    fn new(inner: mpsc::Sender<WithAck<T>>) -> Self {
-        Sender { inner }
-    }
-
     /// Sends a message and waits for acknowledgment
     pub async fn send(&self, data: T) -> Result<(), SendError> {
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -72,19 +71,7 @@ impl fmt::Display for SendError {
 impl std::error::Error for SendError {}
 
 /// A receiver of acknowledged messages
-pub struct Receiver<T> {
-    inner: mpsc::Receiver<WithAck<T>>,
-}
-
-impl<T> Receiver<T> {
-    fn new(inner: mpsc::Receiver<WithAck<T>>) -> Self {
-        Receiver { inner }
-    }
-
-    pub async fn recv(&mut self) -> Option<WithAck<T>> {
-        self.inner.recv().await
-    }
-}
+pub type Receiver<T> = mpsc::Receiver<WithAck<T>>;
 
 /// Create a new acknowledged channel with the specified capacity
 ///
@@ -92,5 +79,5 @@ impl<T> Receiver<T> {
 /// to be acknowledged before releasing the sender
 pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     let (tx, rx) = mpsc::channel(capacity);
-    (Sender::new(tx), Receiver::new(rx))
+    (Sender { inner: tx }, rx)
 }

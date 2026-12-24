@@ -78,8 +78,9 @@ where
 {
     let system = crate::runtime::System::try_from(cur).expect("failed to serialize current state");
 
+    let tgt = Arc::new(serde_json::to_value(tgt)?);
     let res = find_workflow_to_target::<T>(db, &system, &tgt)?;
-    Ok(res)
+    Ok(res.map(|(workflow, _)| workflow))
 }
 
 #[test]
@@ -743,7 +744,8 @@ fn it_applies_workflow_changes_to_reach_the_target_state() {
     };
 
     let system = crate::runtime::System::try_from(initial).unwrap();
-    let workflow = find_workflow_to_target::<MyState>(&domain, &system, &target)
+    let tgt = Arc::new(serde_json::to_value(&target).unwrap());
+    let (workflow, _) = find_workflow_to_target::<MyState>(&domain, &system, &tgt)
         .unwrap()
         .unwrap();
 

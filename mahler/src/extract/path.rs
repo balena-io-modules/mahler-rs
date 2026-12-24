@@ -1,7 +1,7 @@
 use std::fmt::{Display, Formatter};
 
 use crate::result::Result;
-use crate::runtime::{Channel, Context, FromContext, FromSystem, System};
+use crate::runtime::{Context, FromContext};
 
 /// Extracts the full path that the Task is being applied to
 ///
@@ -38,12 +38,6 @@ impl FromContext for Path {
 impl Display for Path {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
-    }
-}
-
-impl FromSystem for Path {
-    fn from_system(_: &System, context: &Context, _: &Channel) -> Result<Self> {
-        Self::from_context(context)
     }
 }
 

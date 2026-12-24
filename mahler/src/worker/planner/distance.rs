@@ -1,70 +1,41 @@
 use json_patch::{diff, Patch};
 use jsonptr::Pointer;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::json::{Operation, Path, Value};
+use crate::json::{children, Operation, OperationKind, Path, Value};
 
 #[derive(Debug)]
 pub struct Distance {
     pub required: Vec<Operation>,
     pub ignored: Vec<Operation>,
-    pub operations: Vec<Operation>,
+    /// Every operation that may help move toward the target, ordered by path
+    pub operations: Vec<(Path, OperationKind)>,
 }
 
-fn insert_remove_ops(ops: &mut BTreeSet<Operation>, path: &Pointer, value: &Value) {
-    let mut queue = Vec::new();
-    queue.push((path.to_buf(), value));
-
-    while let Some((path, value)) = queue.pop() {
-        if value.is_object() {
-            let obj = value.as_object().unwrap();
-            for (k, v) in obj.iter() {
-                let path = path.concat(Pointer::parse(&format!("/{k}")).unwrap());
-                // Insert a remove operation for each child
-                ops.insert(Operation::Delete {
-                    path: Path::new(path.as_ref()),
-                });
-
-                // Append the value to the queue
-                queue.push((path, v));
-            }
-        }
-
-        if value.is_array() {
-            let obj = value.as_array().unwrap();
-            for (k, v) in obj.iter().enumerate() {
-                let path = path.concat(Pointer::parse(&format!("/{k}")).unwrap());
-
-                // Insert a remove operation for each child
-                ops.insert(Operation::Delete {
-                    path: Path::new(path.as_ref()),
-                });
-
-                // Append the value to the queue
-                queue.push((path, v));
-            }
-        }
+/// Insert a delete operation for every descendant of the value at `path`
+fn insert_delete_ops(ops: &mut BTreeMap<Path, OperationKind>, path: &Pointer, value: &Value) {
+    for (child, v) in children(path, value) {
+        ops.entry(Path::new(&child))
+            .or_insert(OperationKind::Delete);
+        insert_delete_ops(ops, &child, v);
     }
 }
 
 impl fmt::Display for Distance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{{\"required\": [")?;
-        for (i, op) in self.required.iter().enumerate() {
-            if i > 0 {
-                write!(f, ", ")?;
-            }
-            op.fmt(f)?;
-        }
-        write!(f, "], \"ignored\": [")?;
-        for (i, op) in self.ignored.iter().enumerate() {
-            if i > 0 {
-                write!(f, ", ")?;
-            }
-            op.fmt(f)?;
-        }
-        write!(f, "]}}")
+        let list = |ops: &[Operation]| {
+            ops.iter()
+                .map(|op| op.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        write!(
+            f,
+            "{{\"required\": [{}], \"ignored\": [{}]}}",
+            list(&self.required),
+            list(&self.ignored)
+        )
     }
 }
 
@@ -82,61 +53,41 @@ impl Distance {
     /// it might be necessary to remove every child of `/a/b` before being able to remove the
     /// path.
     ///
-    /// The distance encodes all the possible operations that can be used to move
-    /// between two states.
-    ///
-    /// When creating a new distance, an ignore list can be added. Changes for path prefixed by any of the
-    /// paths in the ignore list are not added to the operations list.
-    pub fn new(src: &Value, tgt: &Value, ignore: &[Path]) -> Distance {
-        let mut operations = BTreeSet::new();
-
-        // calculate differences between the system root and
-        // the target
+    /// Changes on paths prefixed by any of the paths in `ignore` are reported as ignored and
+    /// are not added to the operations list.
+    pub fn new<'a>(
+        src: &Value,
+        tgt: &Value,
+        ignore: impl Iterator<Item = &'a Path> + Clone,
+    ) -> Distance {
         let Patch(changes) = diff(src, tgt);
-
         let (ignored, required): (Vec<_>, Vec<_>) = changes
             .into_iter()
             .map(Operation::from)
-            .partition(|op| ignore.iter().any(|p| p.is_prefix_of(op.path())));
+            .partition(|op| ignore.clone().any(|p| p.is_prefix_of(op.path())));
 
+        // The first operation inserted for a path wins
+        let mut operations = BTreeMap::new();
         for op in required.iter() {
-            // For every operation on the list of changes
             let path = op.path().as_ref();
 
-            // get all paths up to the root
-            let mut parent = path;
-            while let Some(newparent) = parent.parent() {
-                // get the target at the parent to use as value
-                // no matter the operation, the parent of the target should
-                // always exist. If it doesn't there is a bug (probbly in jsonptr)
-                let value = newparent
-                    .resolve(tgt)
-                    .unwrap_or_else(|e| panic!("path `{path}` should be resolvable on state: {e}"));
-
-                // Insert a replace operation for each one
-                operations.insert(Operation::Update {
-                    path: Path::new(newparent),
-                    value: value.clone(),
-                });
-
-                parent = newparent;
+            // A change to a path can also come from an update of any of its parents
+            for parent in std::iter::successors(path.parent(), |p| p.parent()) {
+                operations
+                    .entry(Path::new(parent))
+                    .or_insert(OperationKind::Update);
             }
 
-            // for every delete operation '/a/b/c', add child
-            // nodes of the deleted path with 'remove' operation
+            // Deleting a path may require deleting its children first
             if let Operation::Delete { .. } = op {
-                // By definition of the remove operation the path should be
-                // resolvable on the left side of the diff
+                // By definition of the remove operation the path is resolvable on the source
                 let value = path
                     .resolve(src)
                     .unwrap_or_else(|e| panic!("path `{path}` should be resolvable on state: {e}"));
-
-                // add remove operations for inner values
-                insert_remove_ops(&mut operations, path, value);
+                insert_delete_ops(&mut operations, path, value);
             }
 
-            // Finally insert the actual operation
-            operations.insert(op.clone());
+            operations.entry(op.path().clone()).or_insert(op.kind());
         }
 
         Distance {
@@ -157,16 +108,13 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    fn distance_eq(src: Value, tgt: Value, result: Vec<Value>) {
-        let distance = Distance::new(&src, &tgt, &[]);
-
-        // Serialize results to make comparison easier
-        let ops: Vec<Value> = distance
+    fn distance_eq(src: Value, tgt: Value, result: Vec<(&str, OperationKind)>) {
+        let distance = Distance::new(&src, &tgt, std::iter::empty());
+        let ops: Vec<(&str, OperationKind)> = distance
             .operations
             .iter()
-            .map(|o| serde_json::to_value(o).unwrap())
+            .map(|(path, kind)| (path.as_str(), *kind))
             .collect();
-
         assert_eq!(ops, result)
     }
 
@@ -176,41 +124,55 @@ mod tests {
             json!({"a": 1, "b": "one", "c": {"k": "v"}}),
             json!({"a": 2, "b": "one", "c": {}}),
             vec![
-                json!({"op": "update", "path": "", "value": {"a": 2, "b": "one", "c": {}}}),
-                json!({"op": "update", "path": "/a", "value": 2}),
-                json!({"op": "update", "path": "/c", "value": {}}),
-                json!({"op": "delete", "path": "/c/k"}),
+                ("", OperationKind::Update),
+                ("/a", OperationKind::Update),
+                ("/c", OperationKind::Update),
+                ("/c/k", OperationKind::Delete),
             ],
         );
         distance_eq(
             json!({"a": 1, "b": "one", "c": {"k": "v"}}),
             json!({"a": 2}),
             vec![
-                json!({"op": "update", "path": "", "value": {"a": 2}}),
-                json!({"op": "update", "path": "/a", "value": 2}),
-                json!({"op": "delete", "path": "/b"}),
-                json!({"op": "delete", "path": "/c"}),
-                json!({"op": "delete", "path": "/c/k"}),
+                ("", OperationKind::Update),
+                ("/a", OperationKind::Update),
+                ("/b", OperationKind::Delete),
+                ("/c", OperationKind::Delete),
+                ("/c/k", OperationKind::Delete),
             ],
         );
         distance_eq(
             json!({"a": 1, "b": "one", "c": {"k": "v"}}),
             json!({"a": 2, "b": "two", "c": {"k": "v"}}),
             vec![
-                json!({"op": "update", "path": "", "value": {"a": 2, "b": "two", "c": {"k": "v"}}}),
-                json!({"op": "update", "path": "/a", "value": 2}),
-                json!({"op": "update", "path": "/b", "value": "two"}),
+                ("", OperationKind::Update),
+                ("/a", OperationKind::Update),
+                ("/b", OperationKind::Update),
             ],
         );
         distance_eq(
             json!({"a": {"b": {"c": {"d": "e"}}}}),
             json!({"a": {"b": {}}}),
             vec![
-                json!({"op": "update", "path": "", "value": {"a": {"b": {}}}}),
-                json!({"op": "update", "path": "/a", "value": {"b": {}}}),
-                json!({"op": "update", "path": "/a/b", "value": {}}),
-                json!({"op": "delete", "path": "/a/b/c"}),
-                json!({"op": "delete", "path": "/a/b/c/d"}),
+                ("", OperationKind::Update),
+                ("/a", OperationKind::Update),
+                ("/a/b", OperationKind::Update),
+                ("/a/b/c", OperationKind::Delete),
+                ("/a/b/c/d", OperationKind::Delete),
+            ],
+        );
+    }
+
+    #[test]
+    fn it_escapes_keys_of_deleted_children() {
+        distance_eq(
+            json!({"c": {"a/b": {"x~y": 1}}}),
+            json!({}),
+            vec![
+                ("", OperationKind::Update),
+                ("/c", OperationKind::Delete),
+                ("/c/a~1b", OperationKind::Delete),
+                ("/c/a~1b/x~0y", OperationKind::Delete),
             ],
         );
     }

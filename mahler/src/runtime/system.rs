@@ -15,7 +15,9 @@ use super::resources::Resources;
 #[derive(Clone)]
 pub struct System {
     state: Value,
-    resources: Resources,
+    // resources never change after the worker is initialized, so copies of the
+    // system share them
+    resources: Arc<Resources>,
 }
 
 impl std::fmt::Debug for System {
@@ -38,43 +40,54 @@ impl System {
     ///
     /// It will return an [Error](`crate::error::Error`) of type [ErrorKind::Serialization](`crate::error::ErrorKind::Serialization`) if the
     /// state cannot be serialized into JSON
-    pub fn try_from<S>(state: S) -> Result<Self>
+    pub(crate) fn try_from<S>(state: S) -> Result<Self>
     where
         S: Serialize,
     {
         let state = serde_json::to_value(state)?;
         Ok(Self {
             state,
-            resources: Resources::new(),
+            resources: Arc::default(),
         })
     }
 
     /// Get a reference to the inner system state as a [json::Value](`Value`)
-    pub fn inner_state(&self) -> &Value {
+    pub(crate) fn inner_state(&self) -> &Value {
         &self.state
     }
 
-    /// Get a mutable reference to the inner system state as a [json::Value](`Value`)
-    pub fn inner_state_mut(&mut self) -> &mut Value {
-        &mut self.state
-    }
-
     /// Try to deserialize the inner system state into the desired type
-    pub fn state<S>(&self) -> Result<S>
+    pub(crate) fn state<S>(&self) -> Result<S>
     where
         S: DeserializeOwned,
     {
-        let s = serde_json::from_value(self.state.clone())?;
-        Ok(s)
+        Ok(S::deserialize(&self.state)?)
+    }
+
+    /// Return the system state as seen through the type `S`
+    ///
+    /// The state is deserialized into `S` and serialized back, which drops any
+    /// fields that `S` does not include (e.g. the internal fields of a state
+    /// [target](`crate::state::State::Target`))
+    pub(crate) fn state_as<S>(&self) -> Result<Value>
+    where
+        S: Serialize + DeserializeOwned,
+    {
+        Ok(serde_json::to_value(self.state::<S>()?)?)
+    }
+
+    /// Apply a JSON patch to the inner system state
+    pub(crate) fn patch(&mut self, changes: &[crate::json::PatchOperation]) -> Result<()> {
+        json_patch::patch(&mut self.state, changes).map_err(crate::error::Error::internal)
     }
 
     /// Update the system resources
-    pub fn set_resources(&mut self, resources: Resources) {
-        self.resources = resources;
+    pub(crate) fn set_resources(&mut self, resources: Resources) {
+        self.resources = Arc::new(resources);
     }
 
     /// Get a reference resource of type `<R>` from the system
-    pub fn resource<R>(&self) -> Option<Arc<R>>
+    pub(crate) fn resource<R>(&self) -> Option<Arc<R>>
     where
         R: Send + Sync + 'static,
     {

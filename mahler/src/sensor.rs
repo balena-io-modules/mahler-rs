@@ -69,7 +69,7 @@ use tokio_stream::{Stream, StreamExt};
 use crate::error::Error;
 use crate::json::{PathArgs, Value};
 use crate::result::Result;
-use crate::runtime::{Channel, Context, FromSystem, Id, System};
+use crate::runtime::{CallWith, Context, Id, System};
 use crate::serde::Serialize;
 
 /// A boxed stream of JSON values that sensors produce
@@ -77,7 +77,7 @@ pub type SensorStream = Pin<Box<dyn Stream<Item = Result<Value>> + Send + 'stati
 
 /// Trait for functions that can be converted into sensors
 ///
-/// A SensorBuilder is any function that accepts zero or more [extractors](`FromSystem`) as
+/// A SensorBuilder is any function that accepts zero or more [extractors](`crate::extract`) as
 /// arguments and returns something that can be converted into a [`Stream`] of values.
 ///
 /// Note that the builder is only called when the sensor is initialized, thus system extractors
@@ -86,6 +86,7 @@ pub trait SensorBuilder<T, U>: Clone + Sync + Send + 'static {
     /// Create the sensor stream from the given context
     ///
     /// This is called when subscribing to a sensor for a specific path.
+    #[doc(hidden)]
     fn call(&self, system: &System, context: &Context) -> Result<SensorStream>;
 }
 
@@ -127,40 +128,16 @@ where
     }
 }
 
-// Macro to implement SensorHandler for functions with varying numbers of FromContext extractors
-macro_rules! impl_sensor_handler {
-    (
-        $($ty:ident),*
-    ) => {
-        #[allow(non_snake_case, unused)]
-        impl<F, $($ty,)* U, S> SensorBuilder<($($ty,)*), U> for F
-        where
-            F: Fn($($ty,)*) -> S + Clone + Send + Sync + 'static,
-            S: IntoSensorStream<U>,
-            $($ty: FromSystem + Send,)*
-        {
-            fn call(&self, system: &System, context: &Context) -> Result<SensorStream> {
-                $(
-                    let $ty = $ty::from_system(system, context, &Channel::detached())?;
-                )*
-
-                let stream = (self)($($ty,)*);
-                Ok(stream.into_sensor_stream())
-            }
-        }
-    };
+impl<F, T, S, U> SensorBuilder<T, U> for F
+where
+    F: CallWith<T, Output = S>,
+    S: IntoSensorStream<U>,
+{
+    fn call(&self, system: &System, context: &Context) -> Result<SensorStream> {
+        self.call_with(system, context)
+            .map(IntoSensorStream::into_sensor_stream)
+    }
 }
-
-// Implement for 0-8 extractors
-impl_sensor_handler!();
-impl_sensor_handler!(T1);
-impl_sensor_handler!(T1, T2);
-impl_sensor_handler!(T1, T2, T3);
-impl_sensor_handler!(T1, T2, T3, T4);
-impl_sensor_handler!(T1, T2, T3, T4, T5);
-impl_sensor_handler!(T1, T2, T3, T4, T5, T6);
-impl_sensor_handler!(T1, T2, T3, T4, T5, T6, T7);
-impl_sensor_handler!(T1, T2, T3, T4, T5, T6, T7, T8);
 
 /// Type alias for the sensor factory function
 type SensorBuilderRef = Arc<dyn Fn(&System, &Context) -> Result<SensorStream> + Send + Sync>;
@@ -170,7 +147,7 @@ type SensorBuilderRef = Arc<dyn Fn(&System, &Context) -> Result<SensorStream> + 
 /// Sensors are created using the [`sensor`] function and registered with a Worker.
 #[derive(Clone)]
 pub(crate) struct Sensor {
-    pub id: Id,
+    id: Id,
     builder: SensorBuilderRef,
 }
 
@@ -198,42 +175,42 @@ impl fmt::Debug for Sensor {
     }
 }
 
-impl PartialEq for Sensor {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-    }
-}
-
-impl Eq for Sensor {}
-
 /// Registry of sensors mapped to routes
 #[derive(Default, Debug, Clone)]
-pub(crate) struct SensorRouter(Router<Sensor>);
+pub(crate) struct SensorRouter {
+    router: Router<Sensor>,
+    // the router does not keep count of its routes
+    len: usize,
+}
 
 impl SensorRouter {
     /// Create a new empty sensor registry
     pub fn new() -> Self {
-        Self(Router::new())
+        Self::default()
     }
 
-    /// Add a sensor to the registry
+    /// Add a sensor to the registry, replacing any sensor already assigned to the route
     ///
     /// # Panics
     ///
     /// This function will panic if the route is not a valid path
-    pub fn insert(&mut self, route: &'static str, sensor: Sensor) -> Option<Sensor> {
-        // remove the route if it already exists
-        let old_sensor = self.0.remove(route);
+    pub fn insert(&mut self, route: &'static str, sensor: Sensor) {
+        if self.router.remove(route).is_none() {
+            self.len += 1;
+        }
+        self.router
+            .insert(route, sensor)
+            .expect("route should be valid");
+    }
 
-        // (re)insert the queue to the router
-        self.0.insert(route, sensor).expect("route should be valid");
-
-        old_sensor
+    /// Return true if no sensors are registered
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     /// Find a sensor matching the given route
     pub fn at(&self, path: &str) -> Option<(PathArgs, &Sensor)> {
-        self.0
+        self.router
             .at(path)
             .map(|matched| (PathArgs::from(matched.params), matched.value))
             .ok()
