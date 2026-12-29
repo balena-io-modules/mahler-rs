@@ -8,8 +8,8 @@ use crate::sync::Sender;
 /// The `Channel` allows tasks to send state changes and rollback checkpoints back to the worker during execution,
 /// enabling real-time progress updates. This can be used by extractors to propagate changes
 /// during a long operation.
-#[derive(Clone)]
-pub struct Channel {
+#[derive(Clone, Default)]
+pub(crate) struct Channel {
     sender: Option<Sender<(Patch, Option<Value>)>>,
 }
 
@@ -29,35 +29,17 @@ impl std::fmt::Debug for Channel {
 }
 
 impl Channel {
-    /// Return true if the channel is detached
-    pub fn is_detached(&self) -> bool {
+    /// Return true if the channel is not connected to a worker, e.g. during planning
+    pub(crate) fn is_detached(&self) -> bool {
         self.sender.is_none()
     }
 
-    /// Create a detached channel. A detached channel is not connected to a worker
-    pub fn detached() -> Self {
-        Self { sender: None }
-    }
-
-    /// Communicate the changes to the global state
-    pub async fn send(&self, changes: Patch) -> Result<()> {
+    /// Communicate the changes to the global state, optionally updating the task
+    /// rollback checkpoint
+    pub(crate) async fn send(&self, changes: Patch, checkpoint: Option<Value>) -> Result<()> {
         if let Some(sender) = self.sender.as_ref() {
             sender
-                .send((changes, None))
-                .await
-                .map_err(Error::internal)?;
-        }
-        Ok(())
-    }
-
-    /// Communicate changes and update the checkpoint
-    ///
-    /// Like [`send`](Channel::send), but also sends the given value as the
-    /// current checkpoint alongside the patch.
-    pub async fn send_and_commit(&self, changes: Patch, checkpoint: Value) -> Result<()> {
-        if let Some(sender) = self.sender.as_ref() {
-            sender
-                .send((changes, Some(checkpoint)))
+                .send((changes, checkpoint))
                 .await
                 .map_err(Error::internal)?;
         }

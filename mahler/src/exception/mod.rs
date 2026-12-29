@@ -54,6 +54,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::description::DescribeFn;
 pub use crate::description::Description;
 use crate::json::OperationMatcher;
 use crate::result::Result;
@@ -64,7 +65,6 @@ mod handler;
 pub use handler::*;
 
 type ExceptionFn = Arc<dyn Fn(&System, &Context) -> Result<bool> + Send + Sync>;
-type DescriptionFn = Arc<dyn Fn(&Context) -> Result<String> + Send + Sync>;
 
 /// An atomic task
 #[derive(Clone)]
@@ -72,7 +72,7 @@ pub struct Exception {
     id: Id,
     operation: OperationMatcher,
     exception: ExceptionFn,
-    description: Option<DescriptionFn>,
+    description: Option<DescribeFn>,
 }
 
 impl Exception {
@@ -106,21 +106,22 @@ impl Exception {
     /// Set a human readable description for the Exception
     ///
     /// A [description](`crate::exception::Description`) is any function that accepts zero or more context
-    /// extractors and returns a String. A context extractor is a type that implements
-    /// [FromContext](`crate::runtime::FromContext`)
+    /// extractors and returns a String. The supported context
+    /// extractors are [`Target`](`crate::extract::Target`), [`Args`](`crate::extract::Args`) and
+    /// [`Path`](`crate::extract::Path`)
     ///
     /// The description will be returned with the workflow as a reason for the exception
     pub fn with_description<D, T>(mut self, description: D) -> Self
     where
         D: Description<T>,
     {
-        let description: DescriptionFn = Arc::new(move |ctx| description.call(ctx));
+        let description: DescribeFn = Arc::new(move |ctx| description.call(ctx));
         self.description = Some(description);
         self
     }
 
     /// Get the operation assigned to the exception
-    pub fn operation(&self) -> &OperationMatcher {
+    pub(crate) fn operation(&self) -> &OperationMatcher {
         &self.operation
     }
 }
@@ -162,8 +163,8 @@ impl Ord for Exception {
 }
 
 macro_rules! define_exception {
-    ($func_name:ident, $operation:expr) => {
-        #[doc = concat!("Create a new `Exception` for the [`", stringify!($operation), "`] operation.")]
+    ($func_name:ident, $operation:expr, $doc:literal) => {
+        #[doc = $doc]
         pub fn $func_name<H, T>(handler: H) -> Exception
         where
             H: ExceptionHandler<T>,
@@ -173,7 +174,23 @@ macro_rules! define_exception {
     };
 }
 
-define_exception!(create, OperationMatcher::Create);
-define_exception!(update, OperationMatcher::Update);
-define_exception!(delete, OperationMatcher::Delete);
-define_exception!(any, OperationMatcher::Any);
+define_exception!(
+    create,
+    OperationMatcher::Create,
+    "Create a new `Exception` that applies when a value needs to be created at the exception path."
+);
+define_exception!(
+    update,
+    OperationMatcher::Update,
+    "Create a new `Exception` that applies when the value at the exception path needs to be updated."
+);
+define_exception!(
+    delete,
+    OperationMatcher::Delete,
+    "Create a new `Exception` that applies when the value at the exception path needs to be deleted."
+);
+define_exception!(
+    any,
+    OperationMatcher::Any,
+    "Create a new `Exception` that applies to any operation at the exception path."
+);

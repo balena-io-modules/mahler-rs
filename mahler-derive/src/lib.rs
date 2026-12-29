@@ -128,303 +128,124 @@ fn validate_enum_variants(data_enum: &syn::DataEnum) -> Result<()> {
     Ok(())
 }
 
-/// Process named fields to generate target field definitions
-fn process_named_fields(
-    fields: &Punctuated<Field, Token![,]>,
-) -> Result<Vec<proc_macro2::TokenStream>> {
-    let mut target_fields = Vec::new();
-
-    for field in fields {
-        let field_name = field.ident.as_ref().expect("named field has ident");
-        let field_type = &field.ty;
-        let field_vis = &field.vis;
-
-        let attrs = parse_mahler_field_attrs(&field.attrs)?;
-
-        if !attrs.internal {
-            let target_attrs = filter_field_attributes(&field.attrs);
-
-            target_fields.push(quote! {
-                #(#target_attrs)*
-                #field_vis #field_name: <#field_type as ::mahler::state::State>::Target
-            });
-        }
+/// Reject `#[serde(...)]` attributes on the type, its fields or its variants
+///
+/// The serde impls of the type and of its target are generated separately, and user serde
+/// attributes cannot be applied to both consistently: e.g. a `with` module written for a field's
+/// type does not apply to the field's target type. If the attributes reached only one side, the
+/// JSON of the state and the target would diverge. The compiler only accepts these attributes
+/// when another derive on the type, such as `schemars::JsonSchema`, registers them.
+fn reject_serde_attributes(input: &DeriveInput) -> Result<()> {
+    // `Box<dyn Iterator>` unifies the different iterator types returned by each match arm
+    let nested: Box<dyn Iterator<Item = &Attribute>> = match &input.data {
+        Data::Struct(data_struct) => Box::new(data_struct.fields.iter().flat_map(|f| &f.attrs)),
+        Data::Enum(data_enum) => Box::new(data_enum.variants.iter().flat_map(|v| &v.attrs)),
+        Data::Union(_) => Box::new(std::iter::empty()),
+    };
+    match input
+        .attrs
+        .iter()
+        .chain(nested)
+        .find(|attr| attr.path().is_ident("serde"))
+    {
+        Some(attr) => Err(Error::new_spanned(
+            attr,
+            "serde attributes are not supported on #[derive(State)] types, as they cannot be applied consistently to the type and its target",
+        )),
+        None => Ok(()),
     }
-
-    Ok(target_fields)
-}
-
-/// Process unnamed fields to generate target field definitions
-fn process_unnamed_fields(
-    fields: &Punctuated<Field, Token![,]>,
-) -> Result<Vec<proc_macro2::TokenStream>> {
-    let mut target_fields = Vec::new();
-
-    for field in fields.iter() {
-        let field_type = &field.ty;
-
-        let attrs = parse_mahler_field_attrs(&field.attrs)?;
-
-        if attrs.internal {
-            return Err(Error::new_spanned(
-                field,
-                "#[mahler(internal)] is only supported on named struct fields, not tuple struct fields",
-            ));
-        }
-
-        let target_attrs = filter_field_attributes(&field.attrs);
-
-        target_fields.push(quote! {
-            #(#target_attrs)*
-            <#field_type as ::mahler::state::State>::Target
-        });
-    }
-
-    Ok(target_fields)
 }
 
 /// Check if a type is Option<T>
 fn is_option_type(ty: &syn::Type) -> bool {
-    if let syn::Type::Path(type_path) = ty {
-        if let Some(segment) = type_path.path.segments.last() {
-            return segment.ident == "Option";
-        }
-    }
-    false
+    last_type_ident(ty).is_some_and(|ident| ident == "Option")
 }
 
 /// Check if a type is a collection type (List, Set, or Map)
 fn is_collection_type(ty: &syn::Type) -> bool {
-    if let syn::Type::Path(type_path) = ty {
-        if let Some(segment) = type_path.path.segments.last() {
-            let ident = &segment.ident;
-            return ident == "List" || ident == "Set" || ident == "Map";
-        }
+    last_type_ident(ty).is_some_and(|ident| ident == "List" || ident == "Set" || ident == "Map")
+}
+
+fn last_type_ident(ty: &syn::Type) -> Option<&Ident> {
+    match ty {
+        syn::Type::Path(type_path) => type_path.path.segments.last().map(|s| &s.ident),
+        _ => None,
     }
-    false
+}
+
+/// Serde attributes for a named field
+///
+/// `Option` fields are skipped when `None` and default to `None` when missing. Collections
+/// and fields marked `#[mahler(default)]` use their default value when missing.
+fn serde_field_attrs(field: &Field, attrs: &MahlerFieldAttrs) -> proc_macro2::TokenStream {
+    if is_option_type(&field.ty) {
+        quote! { #[serde(default, skip_serializing_if = "::core::option::Option::is_none")] }
+    } else if is_collection_type(&field.ty) || attrs.default {
+        quote! { #[serde(default)] }
+    } else {
+        quote! {}
+    }
+}
+
+/// Implement `Serialize` and `Deserialize` for the input type
+///
+/// A derive macro cannot add attributes to its input, so serde's derive is applied to a private
+/// copy of the type using serde's [remote derive](https://serde.rs/remote-derive.html), which
+/// reads and writes the fields of the original type.
+fn serde_impls(
+    input: &DeriveInput,
+    body: proc_macro2::TokenStream,
+    container_attrs: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let name = &input.ident;
+    let generics = &input.generics;
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let (de_impl_generics, de_where_clause) = de_generics(generics);
+    let name_str = name.to_string();
+
+    quote! {
+        const _: () = {
+            #[derive(::mahler::serde::Serialize, ::mahler::serde::Deserialize)]
+            #[serde(crate = "::mahler::serde", remote = #name_str, rename = #name_str, bound = "")]
+            #container_attrs
+            #body
+
+            impl #impl_generics ::mahler::serde::Serialize for #name #ty_generics #where_clause {
+                fn serialize<__S>(&self, __serializer: __S) -> ::core::result::Result<__S::Ok, __S::Error>
+                where
+                    __S: ::mahler::serde::Serializer,
+                {
+                    __Remote::serialize(self, __serializer)
+                }
+            }
+
+            impl #de_impl_generics ::mahler::serde::Deserialize<'de> for #name #ty_generics #de_where_clause {
+                fn deserialize<__D>(__deserializer: __D) -> ::core::result::Result<Self, __D::Error>
+                where
+                    __D: ::mahler::serde::Deserializer<'de>,
+                {
+                    __Remote::deserialize(__deserializer)
+                }
+            }
+        };
+    }
 }
 
 /// Build `impl<'de, ...>` generics and where clause for Deserialize impls
 fn de_generics(generics: &syn::Generics) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
     let (_, _, where_clause) = generics.split_for_impl();
-    let de_impl_generics = if generics.params.is_empty() {
-        quote! { <'de> }
-    } else {
-        let params = &generics.params;
-        quote! { <'de, #params> }
-    };
-    let de_where_clause = if let Some(wc) = where_clause {
-        quote! { #wc }
-    } else {
-        quote! {}
-    };
-    (de_impl_generics, de_where_clause)
-}
-
-/// Filter fields, optionally excluding those marked `#[mahler(internal)]`
-fn relevant_fields<'a>(
-    fields: impl Iterator<Item = &'a Field>,
-    exclude_internal: bool,
-) -> Vec<&'a Field> {
-    if exclude_internal {
-        fields
-            .filter(|f| {
-                !parse_mahler_field_attrs(&f.attrs)
-                    .map(|a| a.internal)
-                    .unwrap_or(false)
-            })
-            .collect()
-    } else {
-        fields.collect()
-    }
-}
-
-// ============================================================================
-// Code generation functions
-// ============================================================================
-
-/// Generate Serialize implementation for a struct with named fields
-fn generate_serialize_impl(
-    struct_name: &syn::Ident,
-    fields: &syn::punctuated::Punctuated<Field, syn::Token![,]>,
-    generics: &syn::Generics,
-    exclude_internal: bool,
-) -> proc_macro2::TokenStream {
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-    let relevant = relevant_fields(fields.iter(), exclude_internal);
-
-    let field_count = relevant.len();
-    let struct_name_str = struct_name.to_string();
-
-    let field_serializations: Vec<_> = relevant
-        .iter()
-        .filter_map(|field| {
-            let field_name = field.ident.as_ref()?;
-            let field_name_str = field_name.to_string();
-            let is_option = is_option_type(&field.ty);
-
-            if is_option {
-                // Skip None values for Option fields
-                Some(quote! {
-                    if self.#field_name.is_some() {
-                        __state.serialize_field(#field_name_str, &self.#field_name)?;
-                    }
-                })
-            } else {
-                Some(quote! {
-                    __state.serialize_field(#field_name_str, &self.#field_name)?;
-                })
-            }
-        })
-        .collect();
-
-    quote! {
-        impl #impl_generics ::mahler::serde::Serialize for #struct_name #ty_generics #where_clause {
-            fn serialize<__S>(&self, __serializer: __S) -> ::core::result::Result<__S::Ok, __S::Error>
-            where
-                __S: ::mahler::serde::Serializer,
-            {
-                use ::mahler::serde::ser::SerializeStruct;
-                let mut __state = __serializer.serialize_struct(#struct_name_str, #field_count)?;
-                #(#field_serializations)*
-                __state.end()
-            }
-        }
-    }
-}
-
-/// Generate Deserialize implementation for a struct with named fields
-fn generate_deserialize_impl(
-    struct_name: &syn::Ident,
-    fields: &syn::punctuated::Punctuated<Field, syn::Token![,]>,
-    generics: &syn::Generics,
-    exclude_internal: bool,
-) -> proc_macro2::TokenStream {
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-    let relevant = relevant_fields(fields.iter(), exclude_internal);
-
-    let field_names: Vec<_> = relevant.iter().filter_map(|f| f.ident.as_ref()).collect();
-    let field_strs: Vec<_> = field_names.iter().map(|n| n.to_string()).collect();
-    let struct_name_str = struct_name.to_string();
-
-    // Generate field assignments based on whether they're Option, collection, or #[mahler(default)] types
-    let field_assignments: Vec<_> = relevant
-        .iter()
-        .filter_map(|field| {
-            let field_name = field.ident.as_ref()?;
-            let field_str = field_name.to_string();
-            let attrs = parse_mahler_field_attrs(&field.attrs).ok()?;
-
-            if is_option_type(&field.ty) || is_collection_type(&field.ty) || attrs.default {
-                Some(quote! {
-                    #field_name: #field_name.unwrap_or_default()
-                })
-            } else {
-                Some(quote! {
-                    #field_name: #field_name.ok_or_else(|| ::mahler::serde::de::Error::missing_field(#field_str))?
-                })
-            }
-        })
-        .collect();
-
-    let (de_impl_generics, de_where_clause) = de_generics(generics);
-
-    quote! {
-        impl #de_impl_generics ::mahler::serde::Deserialize<'de> for #struct_name #ty_generics #de_where_clause {
-            fn deserialize<__D>(__deserializer: __D) -> ::core::result::Result<Self, __D::Error>
-            where
-                __D: ::mahler::serde::Deserializer<'de>,
-            {
-                #[allow(non_camel_case_types)]
-                enum __Field {
-                    #(#field_names,)*
-                    __ignore,
-                }
-
-                impl<'de> ::mahler::serde::Deserialize<'de> for __Field {
-                    fn deserialize<__D>(__deserializer: __D) -> ::core::result::Result<Self, __D::Error>
-                    where
-                        __D: ::mahler::serde::Deserializer<'de>,
-                    {
-                        struct __FieldVisitor;
-
-                        impl<'de> ::mahler::serde::de::Visitor<'de> for __FieldVisitor {
-                            type Value = __Field;
-
-                            fn expecting(&self, __formatter: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-                                __formatter.write_str("field identifier")
-                            }
-
-                            fn visit_str<__E>(self, __value: &str) -> ::core::result::Result<Self::Value, __E>
-                            where
-                                __E: ::mahler::serde::de::Error,
-                            {
-                                match __value {
-                                    #(#field_strs => Ok(__Field::#field_names),)*
-                                    _ => Ok(__Field::__ignore),
-                                }
-                            }
-                        }
-
-                        __deserializer.deserialize_identifier(__FieldVisitor)
-                    }
-                }
-
-                struct __Visitor #impl_generics #where_clause {
-                    __phantom: ::core::marker::PhantomData<#struct_name #ty_generics>,
-                }
-
-                impl #de_impl_generics ::mahler::serde::de::Visitor<'de> for __Visitor #ty_generics #de_where_clause {
-                    type Value = #struct_name #ty_generics;
-
-                    fn expecting(&self, __formatter: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-                        __formatter.write_str(concat!("struct ", #struct_name_str))
-                    }
-
-                    fn visit_map<__A>(self, mut __map: __A) -> ::core::result::Result<Self::Value, __A::Error>
-                    where
-                        __A: ::mahler::serde::de::MapAccess<'de>,
-                    {
-                        #(let mut #field_names: Option<_> = None;)*
-
-                        while let Some(__key) = __map.next_key()? {
-                            match __key {
-                                #(__Field::#field_names => {
-                                    if #field_names.is_some() {
-                                        return Err(::mahler::serde::de::Error::duplicate_field(#field_strs));
-                                    }
-                                    #field_names = Some(__map.next_value()?);
-                                })*
-                                __Field::__ignore => {
-                                    let _ = __map.next_value::<::mahler::serde::de::IgnoredAny>()?;
-                                }
-                            }
-                        }
-
-                        Ok(#struct_name {
-                            #(#field_assignments,)*
-                        })
-                    }
-                }
-
-                __deserializer.deserialize_struct(
-                    #struct_name_str,
-                    &[#(#field_strs,)*],
-                    __Visitor { __phantom: ::core::marker::PhantomData }
-                )
-            }
-        }
-    }
+    let params = &generics.params;
+    (quote! { <'de, #params> }, quote! { #where_clause })
 }
 
 /// Generate derive attributes for the target type
 fn generate_target_derives(
     extra_derives: Option<proc_macro2::TokenStream>,
 ) -> proc_macro2::TokenStream {
-    if let Some(extra) = extra_derives {
-        quote! { #[derive(Debug, Clone, #extra)] }
-    } else {
-        quote! { #[derive(Debug, Clone)] }
+    let extra = extra_derives.map(|extra| quote! { , #extra });
+    quote! {
+        #[derive(Debug, Clone, ::mahler::serde::Serialize, ::mahler::serde::Deserialize #extra)]
+        #[serde(crate = "::mahler::serde", bound = "")]
     }
 }
 
@@ -433,6 +254,8 @@ fn generate_target_derives(
 // ============================================================================
 
 fn expand_state_derive(input: DeriveInput) -> Result<TokenStream> {
+    reject_serde_attributes(&input)?;
+
     let struct_name = &input.ident;
     let target_name = format_ident!("{}Target", struct_name);
     let visibility = &input.vis;
@@ -440,310 +263,129 @@ fn expand_state_derive(input: DeriveInput) -> Result<TokenStream> {
     let generics = &input.generics;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
-    let model_path = quote! { ::mahler::state::State };
-
     let extra_derives = extract_mahler_derives(&input.attrs)?;
     let has_extra_derives = extra_derives.is_some();
-
     let derives = generate_target_derives(extra_derives);
+    let struct_attrs = filter_attributes(&input.attrs);
 
-    match input.data {
-        Data::Struct(data_struct) => {
-            match data_struct.fields {
-                Fields::Named(fields) => {
-                    let target_fields = process_named_fields(&fields.named)?;
-                    let serialize_impl =
-                        generate_serialize_impl(struct_name, &fields.named, generics, false);
-                    let deserialize_impl =
-                        generate_deserialize_impl(struct_name, &fields.named, generics, false);
-                    let target_serialize_impl =
-                        generate_serialize_impl(&target_name, &fields.named, generics, true);
-                    let target_deserialize_impl =
-                        generate_deserialize_impl(&target_name, &fields.named, generics, true);
-
-                    let struct_attrs = filter_attributes(&input.attrs);
-
-                    let expanded = quote! {
-                        #serialize_impl
-                        #deserialize_impl
-
-                        #derives
-                        #(#struct_attrs)*
-                        #visibility struct #target_name #generics #where_clause {
-                            #(#target_fields,)*
-                        }
-
-                        #target_serialize_impl
-                        #target_deserialize_impl
-
-                        impl #impl_generics #model_path for #struct_name #ty_generics #where_clause {
-                            type Target = #target_name #ty_generics;
-                        }
-                    };
-
-                    Ok(expanded.into())
-                }
-                Fields::Unnamed(fields) => {
-                    // Only allow single-field tuple structs (newtypes)
-                    if fields.unnamed.len() != 1 {
-                        return Err(Error::new_spanned(
-                            struct_name,
-                            "State can only be derived for tuple structs with exactly one field (newtypes). Multi-field tuple structs are not supported.",
-                        ));
-                    }
-
-                    let target_fields = process_unnamed_fields(&fields.unnamed)?;
-                    let struct_attrs = filter_attributes(&input.attrs);
-                    let field_type = &fields.unnamed.iter().next().unwrap().ty;
-                    let (de_impl_generics, de_where_clause) = de_generics(generics);
-
-                    let expanded = quote! {
-                        impl #impl_generics ::mahler::serde::Serialize for #struct_name #ty_generics #where_clause {
-                            fn serialize<__S>(&self, __serializer: __S) -> ::core::result::Result<__S::Ok, __S::Error>
-                            where
-                                __S: ::mahler::serde::Serializer,
-                            {
-                                self.0.serialize(__serializer)
-                            }
-                        }
-
-                        impl #de_impl_generics ::mahler::serde::Deserialize<'de> for #struct_name #ty_generics #de_where_clause {
-                            fn deserialize<__D>(__deserializer: __D) -> ::core::result::Result<Self, __D::Error>
-                            where
-                                __D: ::mahler::serde::Deserializer<'de>,
-                            {
-                                Ok(#struct_name(<#field_type as ::mahler::serde::Deserialize>::deserialize(__deserializer)?))
-                            }
-                        }
-
-                        #derives
-                        #(#struct_attrs)*
-                        #visibility struct #target_name #generics (#(#target_fields,)*) #where_clause;
-
-                        impl #impl_generics ::mahler::serde::Serialize for #target_name #ty_generics #where_clause {
-                            fn serialize<__S>(&self, __serializer: __S) -> ::core::result::Result<__S::Ok, __S::Error>
-                            where
-                                __S: ::mahler::serde::Serializer,
-                            {
-                                self.0.serialize(__serializer)
-                            }
-                        }
-
-                        impl #de_impl_generics ::mahler::serde::Deserialize<'de> for #target_name #ty_generics #de_where_clause {
-                            fn deserialize<__D>(__deserializer: __D) -> ::core::result::Result<Self, __D::Error>
-                            where
-                                __D: ::mahler::serde::Deserializer<'de>,
-                            {
-                                Ok(#target_name(<<#field_type as ::mahler::state::State>::Target as ::mahler::serde::Deserialize>::deserialize(__deserializer)?))
-                            }
-                        }
-
-                        impl #impl_generics #model_path for #struct_name #ty_generics #where_clause {
-                            type Target = #target_name #ty_generics;
-                        }
-                    };
-
-                    Ok(expanded.into())
-                }
-                Fields::Unit => {
-                    if has_extra_derives {
-                        return Err(Error::new_spanned(
-                            struct_name,
-                            "#[mahler(derive(...))] cannot be used on unit structs. Add the derives directly to the parent type instead.",
-                        ));
-                    }
-
-                    let struct_name_str = struct_name.to_string();
-                    let (de_impl_generics, de_where_clause) = de_generics(generics);
-
-                    let expanded = quote! {
-                        impl #impl_generics ::mahler::serde::Serialize for #struct_name #ty_generics #where_clause {
-                            fn serialize<__S>(&self, __serializer: __S) -> ::core::result::Result<__S::Ok, __S::Error>
-                            where
-                                __S: ::mahler::serde::Serializer,
-                            {
-                                __serializer.serialize_unit_struct(#struct_name_str)
-                            }
-                        }
-
-                        impl #de_impl_generics ::mahler::serde::Deserialize<'de> for #struct_name #ty_generics #de_where_clause {
-                            fn deserialize<__D>(__deserializer: __D) -> ::core::result::Result<Self, __D::Error>
-                            where
-                                __D: ::mahler::serde::Deserializer<'de>,
-                            {
-                                struct __Visitor;
-
-                                impl<'de> ::mahler::serde::de::Visitor<'de> for __Visitor {
-                                    type Value = #struct_name;
-
-                                    fn expecting(&self, __formatter: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-                                        __formatter.write_str(concat!("unit struct ", #struct_name_str))
-                                    }
-
-                                    fn visit_unit<__E>(self) -> ::core::result::Result<Self::Value, __E>
-                                    where
-                                        __E: ::mahler::serde::de::Error,
-                                    {
-                                        Ok(#struct_name)
-                                    }
-                                }
-
-                                __deserializer.deserialize_unit_struct(#struct_name_str, __Visitor)
-                            }
-                        }
-
-                        #visibility type #target_name #generics = #struct_name #ty_generics #where_clause;
-
-                        impl #impl_generics #model_path for #struct_name #ty_generics #where_clause {
-                            type Target = Self;
-                        }
-                    };
-
-                    Ok(expanded.into())
-                }
+    let state_impl = |target: proc_macro2::TokenStream| {
+        quote! {
+            impl #impl_generics ::mahler::state::State for #struct_name #ty_generics #where_clause {
+                type Target = #target;
             }
         }
+    };
+
+    // Unit structs and enums have no internal fields, so they are their own target
+    let self_target = |kind: &str, remote: proc_macro2::TokenStream| {
+        if has_extra_derives {
+            return Err(Error::new_spanned(
+                struct_name,
+                format!("#[mahler(derive(...))] cannot be used on {kind}. Add the derives directly to the parent type instead."),
+            ));
+        }
+        let serde_impls = serde_impls(&input, remote, quote! {});
+        let target = state_impl(quote! { Self });
+        Ok(quote! {
+            #serde_impls
+            #visibility type #target_name #generics = #struct_name #ty_generics #where_clause;
+            #target
+        })
+    };
+
+    let expanded = match &input.data {
+        Data::Struct(data_struct) => match &data_struct.fields {
+            Fields::Named(fields) => {
+                let mut remote_fields = Vec::new();
+                let mut target_fields = Vec::new();
+                for field in &fields.named {
+                    let mahler_attrs = parse_mahler_field_attrs(&field.attrs)?;
+                    let serde_attrs = serde_field_attrs(field, &mahler_attrs);
+                    let (vis, name, ty) = (&field.vis, &field.ident, &field.ty);
+                    remote_fields.push(quote! { #serde_attrs #name: #ty });
+                    if !mahler_attrs.internal {
+                        let attrs = filter_field_attributes(&field.attrs);
+                        target_fields.push(quote! {
+                            #serde_attrs
+                            #(#attrs)*
+                            #vis #name: <#ty as ::mahler::state::State>::Target
+                        });
+                    }
+                }
+                let serde_impls = serde_impls(
+                    &input,
+                    quote! { struct __Remote #generics #where_clause { #(#remote_fields,)* } },
+                    quote! {},
+                );
+                let target = state_impl(quote! { #target_name #ty_generics });
+
+                quote! {
+                    #serde_impls
+
+                    #derives
+                    #(#struct_attrs)*
+                    #visibility struct #target_name #generics #where_clause {
+                        #(#target_fields,)*
+                    }
+
+                    #target
+                }
+            }
+            Fields::Unnamed(fields) => {
+                // Only allow single-field tuple structs (newtypes)
+                let Some(field) = fields.unnamed.first().filter(|_| fields.unnamed.len() == 1)
+                else {
+                    return Err(Error::new_spanned(
+                        struct_name,
+                        "State can only be derived for tuple structs with exactly one field (newtypes). Multi-field tuple structs are not supported.",
+                    ));
+                };
+
+                if parse_mahler_field_attrs(&field.attrs)?.internal {
+                    return Err(Error::new_spanned(
+                        field,
+                        "#[mahler(internal)] is only supported on named struct fields, not tuple struct fields",
+                    ));
+                }
+
+                let field_type = &field.ty;
+                let field_attrs = filter_field_attributes(&field.attrs);
+                let serde_impls = serde_impls(
+                    &input,
+                    quote! { struct __Remote #generics (#field_type) #where_clause; },
+                    quote! { #[serde(transparent)] },
+                );
+                let target = state_impl(quote! { #target_name #ty_generics });
+
+                quote! {
+                    #serde_impls
+
+                    #derives
+                    #[serde(transparent)]
+                    #(#struct_attrs)*
+                    #visibility struct #target_name #generics (
+                        #(#field_attrs)* <#field_type as ::mahler::state::State>::Target
+                    ) #where_clause;
+
+                    #target
+                }
+            }
+            Fields::Unit => self_target("unit structs", quote! { struct __Remote; })?,
+        },
         Data::Enum(data_enum) => {
-            validate_enum_variants(&data_enum)?;
-
-            if has_extra_derives {
-                return Err(Error::new_spanned(
-                    struct_name,
-                    "#[mahler(derive(...))] cannot be used on enums. Add the derives directly to the parent type instead.",
-                ));
-            }
-            let struct_name_str = struct_name.to_string();
-
-            let variants: Vec<_> = data_enum.variants.iter().collect();
-            let variant_names: Vec<_> = variants.iter().map(|v| &v.ident).collect();
-            let variant_strs: Vec<_> = variant_names.iter().map(|n| n.to_string()).collect();
-            let (de_impl_generics, de_where_clause) = de_generics(generics);
-
-            let expanded = quote! {
-                impl #impl_generics ::mahler::serde::Serialize for #struct_name #ty_generics #where_clause {
-                    fn serialize<__S>(&self, __serializer: __S) -> ::core::result::Result<__S::Ok, __S::Error>
-                    where
-                        __S: ::mahler::serde::Serializer,
-                    {
-                        match self {
-                            #(#struct_name::#variant_names => __serializer.serialize_unit_variant(
-                                #struct_name_str,
-                                0,
-                                #variant_strs
-                            ),)*
-                        }
-                    }
-                }
-
-                impl #de_impl_generics ::mahler::serde::Deserialize<'de> for #struct_name #ty_generics #de_where_clause {
-                    fn deserialize<__D>(__deserializer: __D) -> ::core::result::Result<Self, __D::Error>
-                    where
-                        __D: ::mahler::serde::Deserializer<'de>,
-                    {
-                        #[allow(non_camel_case_types)]
-                        enum __Field {
-                            #(#variant_names,)*
-                        }
-
-                        impl<'de> ::mahler::serde::Deserialize<'de> for __Field {
-                            fn deserialize<__D>(__deserializer: __D) -> ::core::result::Result<Self, __D::Error>
-                            where
-                                __D: ::mahler::serde::Deserializer<'de>,
-                            {
-                                struct __FieldVisitor;
-
-                                impl<'de> ::mahler::serde::de::Visitor<'de> for __FieldVisitor {
-                                    type Value = __Field;
-
-                                    fn expecting(&self, __formatter: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-                                        __formatter.write_str("variant identifier")
-                                    }
-
-                                    fn visit_u64<__E>(self, __value: u64) -> ::core::result::Result<Self::Value, __E>
-                                    where
-                                        __E: ::mahler::serde::de::Error,
-                                    {
-                                        Err(::mahler::serde::de::Error::invalid_value(
-                                            ::mahler::serde::de::Unexpected::Unsigned(__value),
-                                            &"string"
-                                        ))
-                                    }
-
-                                    fn visit_str<__E>(self, __value: &str) -> ::core::result::Result<Self::Value, __E>
-                                    where
-                                        __E: ::mahler::serde::de::Error,
-                                    {
-                                        match __value {
-                                            #(#variant_strs => Ok(__Field::#variant_names),)*
-                                            _ => Err(::mahler::serde::de::Error::unknown_variant(__value, &[#(#variant_strs,)*])),
-                                        }
-                                    }
-
-                                    fn visit_bytes<__E>(self, __value: &[u8]) -> ::core::result::Result<Self::Value, __E>
-                                    where
-                                        __E: ::mahler::serde::de::Error,
-                                    {
-                                        match __value {
-                                            #(v if v == #variant_strs.as_bytes() => Ok(__Field::#variant_names),)*
-                                            _ => {
-                                                let __value = &::core::str::from_utf8(__value).unwrap_or("\u{fffd}");
-                                                Err(::mahler::serde::de::Error::unknown_variant(__value, &[#(#variant_strs,)*]))
-                                            }
-                                        }
-                                    }
-                                }
-
-                                __deserializer.deserialize_identifier(__FieldVisitor)
-                            }
-                        }
-
-                        struct __Visitor #impl_generics #where_clause {
-                            __phantom: ::core::marker::PhantomData<#struct_name #ty_generics>,
-                        }
-
-                        impl #de_impl_generics ::mahler::serde::de::Visitor<'de> for __Visitor #ty_generics #de_where_clause {
-                            type Value = #struct_name #ty_generics;
-
-                            fn expecting(&self, __formatter: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-                                __formatter.write_str(concat!("enum ", #struct_name_str))
-                            }
-
-                            fn visit_enum<__A>(self, __data: __A) -> ::core::result::Result<Self::Value, __A::Error>
-                            where
-                                __A: ::mahler::serde::de::EnumAccess<'de>,
-                            {
-                                use ::mahler::serde::de::VariantAccess;
-                                match __data.variant()? {
-                                    #((__Field::#variant_names, __variant) => {
-                                        __variant.unit_variant()?;
-                                        Ok(#struct_name::#variant_names)
-                                    })*
-                                }
-                            }
-                        }
-
-                        __deserializer.deserialize_enum(
-                            #struct_name_str,
-                            &[#(#variant_strs,)*],
-                            __Visitor { __phantom: ::core::marker::PhantomData }
-                        )
-                    }
-                }
-
-                #visibility type #target_name #generics = #struct_name #ty_generics #where_clause;
-
-                impl #impl_generics #model_path for #struct_name #ty_generics #where_clause {
-                    type Target = Self;
-                }
-            };
-
-            Ok(expanded.into())
+            validate_enum_variants(data_enum)?;
+            let variants = data_enum.variants.iter().map(|v| &v.ident);
+            self_target("enums", quote! { enum __Remote { #(#variants,)* } })?
         }
-        _ => Err(Error::new_spanned(
-            struct_name,
-            "State can only be derived for structs, simple enums and newtypes",
-        )),
-    }
+        Data::Union(_) => {
+            return Err(Error::new_spanned(
+                struct_name,
+                "State can only be derived for structs, simple enums and newtypes",
+            ))
+        }
+    };
+
+    Ok(expanded.into())
 }
 
 /// Derives the `State` trait for a struct or enum, generating a compatible target type.
@@ -762,6 +404,9 @@ fn expand_state_derive(input: DeriveInput) -> Result<TokenStream> {
 ///   one field (newtype pattern).
 /// - **Enums**: Only enums with unit variants (no fields) are supported. Enums with data
 ///   in variants are not allowed.
+/// - **Serde attributes**: `#[serde(...)]` is rejected on the type, its fields and its variants,
+///   even when another derive (e.g. `schemars::JsonSchema`) registers it, since it cannot be
+///   applied consistently to both the type and its target.
 ///
 /// # Attributes
 ///
@@ -835,4 +480,97 @@ fn expand_state_derive(input: DeriveInput) -> Result<TokenStream> {
 pub fn derive_state(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_state_derive(input).unwrap_or_else(|err| err.to_compile_error().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+
+    fn assert_rejected(input: DeriveInput) {
+        let err = reject_serde_attributes(&input).expect_err("serde attribute should be rejected");
+        assert!(err
+            .to_string()
+            .contains("serde attributes are not supported"));
+    }
+
+    #[test]
+    fn rejects_container_serde_attribute() {
+        assert_rejected(parse_quote! {
+            #[serde(rename_all = "camelCase")]
+            struct Service { container_name: String }
+        });
+    }
+
+    #[test]
+    fn rejects_named_field_serde_attribute() {
+        assert_rejected(parse_quote! {
+            struct Service {
+                #[serde(rename = "containerName")]
+                container_name: String,
+            }
+        });
+    }
+
+    #[test]
+    fn rejects_internal_field_serde_attribute() {
+        assert_rejected(parse_quote! {
+            struct Service {
+                #[mahler(internal)]
+                #[serde(default)]
+                container_id: Option<String>,
+            }
+        });
+    }
+
+    #[test]
+    fn rejects_newtype_field_serde_attribute() {
+        assert_rejected(parse_quote! {
+            struct Id(#[serde(with = "id_format")] u64);
+        });
+    }
+
+    #[test]
+    fn rejects_enum_container_serde_attribute() {
+        assert_rejected(parse_quote! {
+            #[serde(rename_all = "lowercase")]
+            enum Status { Running, Stopped }
+        });
+    }
+
+    #[test]
+    fn rejects_enum_variant_serde_attribute() {
+        assert_rejected(parse_quote! {
+            enum Status {
+                #[serde(rename = "up")]
+                Running,
+                Stopped,
+            }
+        });
+    }
+
+    #[test]
+    fn rejects_serde_attribute_in_expansion() {
+        let input: DeriveInput = parse_quote! {
+            #[serde(rename_all = "camelCase")]
+            struct Service { container_name: String }
+        };
+        assert!(expand_state_derive(input).is_err());
+    }
+
+    #[test]
+    fn accepts_non_serde_attributes() {
+        let input: DeriveInput = parse_quote! {
+            /// Docs are kept
+            #[mahler(derive(PartialEq))]
+            #[schemars(description = "a service")]
+            struct Service {
+                #[schemars(length(min = 1))]
+                name: String,
+                #[mahler(internal)]
+                container_id: Option<String>,
+            }
+        };
+        assert!(reject_serde_attributes(&input).is_ok());
+    }
 }

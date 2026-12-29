@@ -1,7 +1,5 @@
 use std::collections::BTreeSet;
 
-use jsonptr::PointerBuf;
-
 use crate::json::Path;
 
 /// Returns the longest subset of non-conflicting paths, preferring prefixes over specific paths.
@@ -28,69 +26,30 @@ where
 }
 
 /// Returns true if a new task domain conflicts with existing cumulative changes.
-pub(super) fn domains_are_conflicting<'a, I>(cumulative_domain: &BTreeSet<Path>, domain: I) -> bool
+pub(super) fn domains_are_conflicting<'a, I>(
+    cumulative_domain: &BTreeSet<Path>,
+    mut domain: I,
+) -> bool
 where
     I: Iterator<Item = &'a Path>,
 {
-    // Check if any path in the domain sets conflict with each other
-    for path1 in domain {
-        for path2 in cumulative_domain.iter() {
-            if path2.is_prefix_of(path1) || path1.is_prefix_of(path2) {
-                return true;
-            }
-        }
-    }
-    false
+    domain.any(|p| {
+        cumulative_domain
+            .iter()
+            .any(|q| q.is_prefix_of(p) || p.is_prefix_of(q))
+    })
 }
 
 /// Computes the longest common prefix over a list of `Path` objects
-///
-/// # Example
-///
-/// ```rust,ignore
-/// let paths = vec![
-///     Path::from_static("/config/server/host"),
-///     Path::from_static("/config/server/port"),
-///     Path::from_static("/config/server/ssl"),
-/// ];
-/// let result = longest_common_prefix(&paths);
-/// assert_eq!(result.as_str(), "/config/server");
-/// ```
 pub(super) fn longest_common_prefix<'a, I>(paths: I) -> Path
 where
     I: IntoIterator<Item = &'a Path>,
 {
-    let mut iter = paths.into_iter();
-
-    // Get the first path to use as the base for comparison
-    let first = match iter.next() {
-        Some(path) => path.as_ref().tokens().collect::<Vec<_>>(),
-        None => return Path::default(),
+    let mut iter = paths.into_iter().map(|p| p.as_ref());
+    let Some(first) = iter.next() else {
+        return Path::default();
     };
-
-    let mut prefix = first;
-
-    for path in iter {
-        let tokens = path.as_ref().tokens().collect::<Vec<_>>();
-        let mut new_prefix = vec![];
-
-        for (a, b) in prefix.iter().zip(tokens.iter()) {
-            if a == b {
-                new_prefix.push(a.clone());
-            } else {
-                break;
-            }
-        }
-
-        prefix = new_prefix;
-        if prefix.is_empty() {
-            break;
-        }
-    }
-
-    let buf = PointerBuf::from_tokens(&prefix);
-
-    Path::new(&buf)
+    Path::new(iter.fold(first, |prefix, p| prefix.intersection(p)))
 }
 
 #[cfg(test)]

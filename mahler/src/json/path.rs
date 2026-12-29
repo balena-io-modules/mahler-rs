@@ -4,19 +4,12 @@ use std::fmt::Display;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use crate::serde::{Serialize, Serializer};
+use super::Value;
+use serde::Serialize;
 
-#[derive(Clone, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize)]
+#[serde(transparent)]
 pub struct Path(PointerBuf);
-
-impl Serialize for Path {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.0.serialize(serializer)
-    }
-}
 
 impl PartialOrd for Path {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -37,7 +30,7 @@ impl Ord for Path {
     }
 }
 impl Path {
-    pub fn new(pointer: &Pointer) -> Self {
+    pub(crate) fn new(pointer: &Pointer) -> Self {
         Self(pointer.to_buf())
     }
 
@@ -46,7 +39,8 @@ impl Path {
     /// # Panics
     ///
     /// This will panic if the string is not a valid path
-    pub fn from_static(s: &'static str) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_static(s: &'static str) -> Self {
         Path(Pointer::from_static(s).to_buf())
     }
 
@@ -55,28 +49,17 @@ impl Path {
         self.0.as_str()
     }
 
+    /// Return true if the path starts with the given pattern.
+    #[cfg(test)]
+    pub(crate) fn starts_with(&self, pat: &'static str) -> bool {
+        self.as_str().starts_with(pat)
+    }
+
     /// Returns true if this path is a prefix of the other path.
     /// A path is a prefix of another if all its tokens match the beginning of the other's tokens.
     /// For example, "/a" is a prefix of "/a/b", but "/a" is NOT a prefix of "/aa".
-    pub fn is_prefix_of(&self, other: &Path) -> bool {
-        let self_tokens: Vec<_> = self.0.tokens().collect();
-        let other_tokens: Vec<_> = other.0.tokens().collect();
-
-        // Empty path is a prefix of everything
-        if self_tokens.is_empty() {
-            return true;
-        }
-
-        // Can't be a prefix if we have more tokens
-        if self_tokens.len() > other_tokens.len() {
-            return false;
-        }
-
-        // Check if all our tokens match the beginning of other's tokens
-        self_tokens
-            .iter()
-            .zip(other_tokens.iter())
-            .all(|(a, b)| a == b)
+    pub(crate) fn is_prefix_of(&self, other: &Path) -> bool {
+        other.0.starts_with(&self.0)
     }
 }
 
@@ -92,6 +75,12 @@ impl From<Path> for String {
     }
 }
 
+impl From<PointerBuf> for Path {
+    fn from(pointer: PointerBuf) -> Self {
+        Path(pointer)
+    }
+}
+
 impl From<Path> for PointerBuf {
     fn from(path: Path) -> Self {
         path.0
@@ -104,21 +93,17 @@ impl AsRef<Pointer> for Path {
     }
 }
 
-impl Deref for Path {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        self.as_str()
-    }
-}
-
 /// Structure to store path arguments that can be matched
 /// against a route
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub struct PathArgs(Vec<(Arc<str>, String)>);
+pub(crate) struct PathArgs(Vec<(Arc<str>, String)>);
 
 impl PathArgs {
-    pub fn insert(&mut self, key: impl AsRef<str>, value: impl Into<String>) -> Option<String> {
+    pub(crate) fn insert(
+        &mut self,
+        key: impl AsRef<str>,
+        value: impl Into<String>,
+    ) -> Option<String> {
         let existing = self.0.iter_mut().find(|(k, _)| k.as_ref() == key.as_ref());
         if let Some((_, v)) = existing {
             let old = v.clone();
@@ -130,12 +115,12 @@ impl PathArgs {
         None
     }
 
-    pub fn contains_key(&self, key: impl AsRef<str>) -> bool {
+    pub(crate) fn contains_key(&self, key: impl AsRef<str>) -> bool {
         self.0.iter().any(|(k, _)| k.as_ref() == key.as_ref())
     }
 
     /// Try to decode args assuming RFC 6901 JSON encoding
-    pub fn try_as_decoded(&self) -> Result<PathArgs, EncodingError> {
+    pub(crate) fn try_as_decoded(&self) -> Result<PathArgs, EncodingError> {
         let items: Result<Vec<(&str, String)>, EncodingError> = self
             .iter()
             .map(|(key, value)| {
@@ -194,6 +179,28 @@ impl<K: AsRef<str>, V: Into<String>> From<Vec<(K, V)>> for PathArgs {
                 .collect(),
         )
     }
+}
+
+/// Iterate over the direct children of a JSON value, along with their paths
+pub(crate) fn children<'a>(
+    path: &'a Pointer,
+    value: &'a Value,
+) -> impl Iterator<Item = (PointerBuf, &'a Value)> + 'a {
+    let (object, array) = match value {
+        Value::Object(obj) => (Some(obj), None),
+        Value::Array(arr) => (None, Some(arr)),
+        _ => (None, None),
+    };
+    let object = object
+        .into_iter()
+        .flatten()
+        .map(move |(k, v)| (path.with_trailing_token(k), v));
+    let array = array
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(move |(i, v)| (path.with_trailing_token(i), v));
+    object.chain(array)
 }
 
 #[cfg(test)]

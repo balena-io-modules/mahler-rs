@@ -153,7 +153,7 @@
 //! or may not perform IO. A [Job](`job::Job`) is the configuration of a task to an operation on
 //! the system state.
 //!
-//! A task is defined via a [Handler](`task::Handler`) and is applied to a specific [Context](`runtime::Context`), which is composed of
+//! A task is defined via a [Handler](`task::Handler`) and is applied to a specific context, which is composed of
 //! an application path (a [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to a part of the
 //! system state), an optional target and zero or more path arguments.
 //!
@@ -163,7 +163,7 @@
 //!
 //! ## Extractors
 //!
-//! An extractor is a type that implements [FromSystem](`runtime::FromSystem`). Extractors are how
+//! An extractor is one of the types in the [extract] module. Extractors are how
 //! the planning/execution context is passed to the handler.
 //!
 //! ```rust
@@ -487,50 +487,19 @@
 //! let expected: Dag<&str> = seq!("+1", "+1");
 //! assert_eq!(workflow.to_string(), expected.to_string());
 //! ```
-pub use mahler_core::error;
-pub use mahler_core::json;
-pub use mahler_core::result;
-pub use mahler_core::serde;
-
-use mahler_core::runtime;
-
-mod description;
-mod system_ext;
-
+pub mod dag;
+pub mod error;
 pub mod exception;
 pub mod extract;
 pub mod job;
+pub mod json;
+pub mod result;
 pub mod sensor;
+pub mod serde;
+pub mod state;
 pub mod task;
 pub mod worker;
 
-pub mod sync {
-    //! State synchronization and runtime control
-
-    // Only expose Interrupt publicly
-    pub use mahler_core::sync::Interrupt;
-
-    pub(crate) use mahler_core::sync::{channel, rw_lock, Reader, Sender, WithAck, Writer};
-}
-
-pub mod dag {
-    //! Directed Acyclic Graph implementation and methods
-    pub use mahler_core::dag::*;
-    pub use mahler_core::{dag, par, seq};
-}
-
-pub mod state {
-    //! State trait and standardized serialization along with State procedural macro
-    //!
-    //! This module provides the State trait which defines how types are serialized
-    //! and deserialized in a standardized way, including the halted state.
-
-    pub use mahler_core::state::*;
-
-    // Expose collection macros under the state module
-    pub use mahler_core::{list, map, set};
-
-    #[cfg(feature = "derive")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
-    pub use mahler_derive::*;
-}
+mod description;
+mod runtime;
+mod sync;

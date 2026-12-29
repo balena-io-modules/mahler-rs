@@ -2,34 +2,37 @@
 
 use std::borrow::Borrow;
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use async_stream::try_stream;
 use jsonptr::{Pointer, PointerBuf};
+use tokio::sync::RwLock;
 use tokio_stream::{Stream, StreamExt, StreamMap};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn, Instrument, Span};
 
+use crate::dag::ExecutionStatus;
 use crate::error::{AggregateError, Error, ErrorKind};
 use crate::exception::Exception;
 use crate::job::Job;
-use crate::json::{Operation, OperationMatcher, Patch, PatchOperation, ReplaceOperation, Value};
+use crate::json::{
+    children, Operation, OperationMatcher, Patch, PatchOperation, ReplaceOperation, Value,
+};
 use crate::result::Result;
 use crate::runtime::{Context, Resources, System};
 use crate::sensor::{Sensor, SensorBuilder, SensorRouter, SensorStream};
 use crate::serde::{de::DeserializeOwned, Serialize};
 use crate::state::State;
-use crate::sync::{channel, rw_lock, Interrupt, Reader, WithAck, Writer};
-use crate::system_ext::SystemExt;
+use crate::sync::{channel, WithAck};
 use crate::task::{Id as TaskId, Task};
 
-mod auto_interrupt;
 mod domain;
 mod planner;
 mod workflow;
 
-use auto_interrupt::AutoInterrupt;
 use domain::Domain;
-use workflow::WorkflowStatus as InnerWorkflowStatus;
 
 pub use workflow::{Ignored, Workflow};
 
@@ -48,17 +51,11 @@ pub trait IntoHook<M>: sealed::Sealed<M> {
     fn into_hook(self) -> Job;
 }
 
-impl<H, T, U, I> sealed::Sealed<(T, U, I)> for H
-where
-    H: crate::task::Handler<T, U, I>,
-    I: 'static,
-{
-}
+impl<H, T, U> sealed::Sealed<(T, U)> for H where H: crate::task::Handler<T, U> {}
 
-impl<H, T, U, I> IntoHook<(T, U, I)> for H
+impl<H, T, U> IntoHook<(T, U)> for H
 where
-    H: crate::task::Handler<T, U, I>,
-    I: 'static,
+    H: crate::task::Handler<T, U>,
 {
     fn into_hook(self) -> Job {
         crate::job::none(self)
@@ -621,8 +618,6 @@ impl<O> Worker<O, Uninitialized> {
     /// meaning only one resource of each type is allowed. If multiple resources of the same type
     /// are configured, only the last one will be used.
     ///
-    /// This method consumes self to use when chaining calls during Worker build
-    ///
     /// ```rust
     /// use serde::{Deserialize, Serialize};
     /// use mahler::worker::{Worker, Uninitialized};
@@ -665,53 +660,6 @@ impl<O> Worker<O, Uninitialized> {
         self
     }
 
-    /// Add/update a shared resource to use within tasks
-    ///
-    /// Resources are stored by [TypeId](`std::any::TypeId`),
-    /// meaning only one resource of each type is allowed. If multiple resources of the same type
-    /// are configured, only the last one will be used.
-    ///
-    /// ```rust
-    /// use mahler::state::State;
-    /// use mahler::worker::{Worker, Uninitialized};
-    ///
-    /// #[derive(State)]
-    /// struct StateModel;
-    ///
-    /// // MyConnection represents a shared resource
-    /// struct MyConnection;
-    ///
-    /// let conn = MyConnection {/* .. */};
-    /// let otherconn = MyConnection { /* .. */};
-    ///
-    /// let mut worker: Worker<StateModel, Uninitialized> = Worker::new()
-    ///         // add conn as resource
-    ///         .resource(conn);
-    ///
-    /// // replace the connection
-    /// worker.use_resource(otherconn);
-    /// ```
-    ///
-    /// Resources can be accessed by jobs using the [Res extractor](`crate::extract::Res`).
-    ///
-    /// ```rust
-    /// use mahler::extract::Res;
-    ///
-    /// struct MyConnection;
-    ///
-    /// fn job_with_resource(res: Res<MyConnection>) {
-    ///     // Access the worker MyConnection instance by dereferencing `res`.
-    ///     // Initializing the extractor will fail if no resource of type MyConnection
-    ///     // has been assigned to the worker.
-    /// }
-    /// ```
-    pub fn use_resource<R>(&mut self, res: R)
-    where
-        R: Send + Sync + 'static,
-    {
-        self.inner.resources.insert(res);
-    }
-
     /// Provide the initial worker state
     ///
     /// This moves the state of the worker to `Ready`. No further jobs may
@@ -739,9 +687,8 @@ impl<O> Worker<O, Uninitialized> {
         system.set_resources(resources);
 
         // Generate unique worker ID
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        let worker_id = RandomState::new().build_hasher().finish();
+        static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(0);
+        let worker_id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Worker::from_inner(Ready {
             domain,
@@ -750,86 +697,6 @@ impl<O> Worker<O, Uninitialized> {
             hooks,
             worker_id,
         }))
-    }
-}
-
-/// Utility trait to allow chaining operations from a workflow created
-/// by calling `initial_state`
-#[async_trait::async_trait]
-pub trait SeekTarget<O: State> {
-    async fn seek_target(self, tgt: O::Target) -> Result<(O, SeekStatus)>
-    where
-        O: State + DeserializeOwned + Send + Unpin + 'static,
-        O::Target: Serialize + Send;
-}
-
-#[async_trait::async_trait]
-impl<O: State> SeekTarget<O> for Result<Worker<O, Ready>> {
-    async fn seek_target(self, tgt: O::Target) -> Result<(O, SeekStatus)>
-    where
-        O: State + DeserializeOwned + Send + Unpin + 'static,
-        O::Target: Serialize + Send,
-    {
-        let worker = self?;
-        worker.seek_target(tgt).await
-    }
-}
-
-/// Utility trait to allow chaining operations from a workflow created
-/// by calling `initial_state`
-#[async_trait::async_trait]
-pub trait RunTask<O: State> {
-    async fn run_task(self, task: Task) -> Result<(O, WorkflowStatus)>
-    where
-        O: State + DeserializeOwned + Send + Unpin + 'static;
-}
-
-#[async_trait::async_trait]
-impl<O: State> RunTask<O> for Result<Worker<O, Ready>> {
-    async fn run_task(self, task: Task) -> Result<(O, WorkflowStatus)>
-    where
-        O: State + DeserializeOwned + Send + Unpin + 'static,
-    {
-        let worker = self?;
-        worker.run_task(task).await
-    }
-}
-
-/// Utility trait to allow chaining operations from a workflow created
-/// by calling `initial_state`
-pub trait FindWorkflow<O: State> {
-    fn find_workflow<T>(self, target: T) -> Result<(Worker<O, Ready>, Option<Workflow>)>
-    where
-        T: Borrow<O::Target>;
-}
-
-impl<O: State> FindWorkflow<O> for Result<Worker<O, Ready>> {
-    fn find_workflow<T>(self, target: T) -> Result<(Worker<O, Ready>, Option<Workflow>)>
-    where
-        T: Borrow<O::Target>,
-    {
-        let worker = self?;
-        let workflow = worker.find_workflow(target)?;
-        Ok((worker, workflow))
-    }
-}
-
-/// Utility trait to allow chaining operations from a workflow created
-/// by calling `initial_state`
-pub trait FindPlan<O: State> {
-    fn find_plan<T>(self, target: T) -> Result<(Worker<O, Ready>, Option<Workflow>)>
-    where
-        T: Borrow<O::Target>;
-}
-
-impl<O: State> FindPlan<O> for Result<Worker<O, Ready>> {
-    fn find_plan<T>(self, target: T) -> Result<(Worker<O, Ready>, Option<Workflow>)>
-    where
-        T: Borrow<O::Target>,
-    {
-        let worker = self?;
-        let workflow = worker.find_plan(target)?;
-        Ok((worker, workflow))
     }
 }
 
@@ -857,14 +724,10 @@ impl<O: State> Worker<O, Ready> {
         let Ready { system, .. } = &self.inner;
 
         // the distance is calculated between target state types
-        let ini = system
-            .state::<O::Target>()
-            .and_then(|s| serde_json::to_value(s).map_err(Error::from))?;
+        let ini = system.state_as::<O::Target>()?;
         let tgt = serde_json::to_value(tgt)?;
 
-        let Patch(changes) = json_patch::diff(&ini, &tgt);
-
-        Ok(changes.into_iter().map(Operation::from).collect())
+        Ok(planner::Distance::new(&ini, &tgt, std::iter::empty()).required)
     }
 
     /// Monitor the state of the system via sensors
@@ -881,7 +744,7 @@ impl<O: State> Worker<O, Ready> {
             let sensor_router = self.inner.sensor_router;
             let state = StreamState::new(system, sensor_router)?;
 
-            let mut sensor_stream = pin!(listen_stream(state, Interrupt::new()));
+            let mut sensor_stream = pin!(listen_stream(state, CancellationToken::new()));
             while let Some(local_state) = sensor_stream.next().await {
                 yield local_state?;
             }
@@ -913,6 +776,12 @@ impl<O: State> Worker<O, Ready> {
     where
         T: Borrow<O::Target>,
     {
+        let tgt = Arc::new(serde_json::to_value(tgt.borrow())?);
+        Ok(self.plan(&tgt)?.map(|(workflow, _)| workflow))
+    }
+
+    /// Find a plan to reach the target, returning the workflow and the expected final state
+    fn plan(&self, tgt: &Arc<Value>) -> Result<Option<(Workflow, System)>> {
         let Ready {
             domain,
             system,
@@ -920,14 +789,11 @@ impl<O: State> Worker<O, Ready> {
             ..
         } = &self.inner;
 
-        let mut workflow = planner::find_workflow_to_target::<O>(domain, system, tgt.borrow())?;
-
-        // Attach worker metadata
-        if let Some(w) = workflow.as_mut() {
-            w.worker_id = *worker_id;
-        }
-
-        Ok(workflow)
+        let plan = planner::find_workflow_to_target::<O>(domain, system, tgt)?;
+        Ok(plan.map(|(mut workflow, system)| {
+            workflow.worker_id = *worker_id;
+            (workflow, system)
+        }))
     }
 
     /// Search for the full workflow to apply for the given target: the convergence plan to get
@@ -935,7 +801,7 @@ impl<O: State> Worker<O, Ready> {
     /// appended at the end
     ///
     /// This is the plan executed by [`seek_target`](Worker::seek_target). It behaves like
-    /// [`find_plan`](Worker::find_workflow), except that registered hooks
+    /// [`find_plan`](Worker::find_plan), except that registered hooks
     /// are evaluated in registration order against the simulated post-workflow state and
     /// concatenated sequentially after all planned tasks. Hooks are planned even when the main
     /// workflow is empty, so a pending hook trigger (e.g. from a previous interrupted run) still
@@ -958,35 +824,22 @@ impl<O: State> Worker<O, Ready> {
     /// # Errors
     ///
     /// Returns an error if planning fails, with the same error conditions as
-    /// [`find_workflow`](Worker::find_workflow).
+    /// [`find_plan`](Worker::find_plan).
     pub fn find_workflow<T>(&self, tgt: T) -> Result<Option<Workflow>>
     where
         T: Borrow<O::Target>,
     {
-        let tgt = tgt.borrow();
+        let tgt = Arc::new(serde_json::to_value(tgt.borrow())?);
+        let Some((mut workflow, mut system)) = self.plan(&tgt)? else {
+            return Ok(None);
+        };
 
-        let Ready {
-            domain,
-            system,
-            worker_id,
-            ..
-        } = &self.inner;
+        // hooks are planned against the simulated post-workflow state and
+        // appended at the end of the plan
+        let hooks = self.find_hooks(&mut system, &tgt)?;
+        workflow.concat(hooks);
 
-        let mut workflow = planner::find_workflow_to_target::<O>(domain, system, tgt)?;
-
-        // Attach worker metadata and pending hooks
-        if let Some(w) = workflow.as_mut() {
-            w.worker_id = *worker_id;
-
-            // hooks are planned against the simulated post-workflow state
-            let mut system = w.apply_changes(system)?;
-
-            // concatenate pending hooks at the end of the plan
-            let hooks = self.find_hooks(&mut system, tgt)?;
-            w.concat(hooks);
-        }
-
-        Ok(workflow)
+        Ok(Some(workflow))
     }
 
     /// Plan registered hooks in registration order against the given state
@@ -995,28 +848,17 @@ impl<O: State> Worker<O, Ready> {
     /// changes of every planned hook. Hooks whose condition is not met are skipped.
     ///
     /// The returned workflow may be empty if no hook conditions are pending.
-    fn find_hooks(&self, system: &mut System, tgt: &O::Target) -> Result<Workflow> {
-        let tgt = serde_json::to_value(tgt).map_err(Error::from)?;
+    fn find_hooks(&self, system: &mut System, tgt: &Arc<Value>) -> Result<Workflow> {
+        let Ready { domain, hooks, .. } = &self.inner;
 
-        let Ready {
-            domain,
-            hooks,
-            worker_id,
-            ..
-        } = &self.inner;
-
-        let mut workflow = Workflow {
-            worker_id: *worker_id,
-            ..Default::default()
-        };
-
+        let mut workflow = Workflow::default();
         for hook_id in hooks {
             let job = domain
                 .find_job("", *hook_id)
                 .ok_or(Error::internal("hook job not found in worker domain"))?;
 
             let task = job.new_task(Context {
-                target: tgt.clone(),
+                target: Arc::clone(tgt),
                 ..Context::new().with_path("")
             });
 
@@ -1117,7 +959,7 @@ impl<O: State> Worker<O, Ready> {
         O: State + DeserializeOwned + Send + Unpin + 'static,
         O::Target: Serialize,
     {
-        let mut state = self.state()?;
+        let state = self.state()?;
 
         info!("searching workflow");
 
@@ -1133,54 +975,13 @@ impl<O: State> Worker<O, Ready> {
         }
 
         let now = Instant::now();
-        let workflow = match self.find_workflow(&tgt)? {
-            Some(w) => w,
-            None => {
-                warn!(time = ?now.elapsed(), "workflow not found");
-                return Ok((state, SeekStatus::NotFound));
-            }
+        let Some(workflow) = self.find_workflow(&tgt)? else {
+            warn!(time = ?now.elapsed(), "workflow not found");
+            return Ok((state, SeekStatus::NotFound));
         };
 
-        if workflow.is_empty() {
-            debug!("nothing to do");
-            return Ok((state, SeekStatus::Success));
-        }
-        info!(time = ?now.elapsed(), "workflow found");
-
-        if tracing::enabled!(tracing::Level::WARN) && !workflow.exceptions().is_empty() {
-            warn!("the following operations were ignored during planning");
-            for ignored in workflow.exceptions() {
-                warn!("{}", ignored.operation);
-                if let Some(reason) = ignored.reason.as_ref() {
-                    warn!("    reason: {reason}");
-                }
-            }
-        }
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            debug!("will execute the following tasks:");
-            for line in workflow.to_string().lines() {
-                debug!("{line}");
-            }
-        }
-
-        let now = Instant::now();
-        info!("executing workflow");
-
-        let mut stream = std::pin::pin!(self.run_workflow(workflow));
-        let mut final_status = SeekStatus::Success;
-
-        while let Some(event) = stream.next().await {
-            match event? {
-                WorkerEvent::StateUpdated(new_state) => state = new_state,
-                WorkerEvent::WorkflowFinished(status) => {
-                    info!(time = ?now.elapsed(), "workflow executed successfully");
-                    final_status = status.into();
-                    break;
-                }
-            }
-        }
-
-        Ok((state, final_status))
+        let (state, status) = self.execute(workflow, state, now).await?;
+        Ok((state, status.into()))
     }
 
     /// Run a task within the context of the worker domain
@@ -1198,7 +999,7 @@ impl<O: State> Worker<O, Ready> {
     /// use mahler::error::ErrorKind;
     /// use mahler::task::{Handler, IO, with_io, enforce};
     /// use mahler::extract::{View, Target};
-    /// use mahler::worker::{Worker, Ready, WorkflowStatus, RunTask};
+    /// use mahler::worker::{Worker, Ready, WorkflowStatus};
     /// use mahler::job::update;
     ///
     /// fn plus_one(mut counter: View<i32>, Target(target): Target<i32>) -> IO<i32> {
@@ -1216,7 +1017,7 @@ impl<O: State> Worker<O, Ready> {
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// // Setup the worker domain and resources
     /// let worker = Worker::new()
-    ///     .job("", update(plus_one)).initial_state(0);
+    ///     .job("", update(plus_one)).initial_state(0)?;
     ///
     /// // Run task emulating a target of 2 and initial state of 0
     /// let (state, status) = worker.run_task(plus_one.with_target(2)).await?;
@@ -1225,7 +1026,7 @@ impl<O: State> Worker<O, Ready> {
     ///
     /// // Run task emulating a target of 2 and initial state of 2 (condition not met)
     /// let worker = Worker::new()
-    ///     .job("", update(plus_one)).initial_state(2);
+    ///     .job("", update(plus_one)).initial_state(2)?;
     ///
     /// let err = worker.run_task(plus_one.with_target(2)).await.unwrap_err();
     /// assert_eq!(err.kind(), ErrorKind::ConditionNotMet);
@@ -1237,7 +1038,7 @@ impl<O: State> Worker<O, Ready> {
         O: State + DeserializeOwned + Send + Unpin + 'static,
         O::Target: Serialize,
     {
-        let mut state = self.state()?;
+        let state = self.state()?;
         let Ready {
             domain,
             system,
@@ -1250,27 +1051,44 @@ impl<O: State> Worker<O, Ready> {
 
         // there is no global target when running a single task, so the current state
         // is used instead
-        task.context_mut().target = system
-            .state::<O::Target>()
-            .and_then(|s| serde_json::to_value(s).map_err(Error::from))?;
+        task.context_mut().target = Arc::new(system.state_as::<O::Target>()?);
 
         // look for a workflow for the task, the simulated state is discarded
-        let mut workflow = match planner::find_workflow_for_task(task, domain, system) {
-            Ok(w) => w,
-            Err(e) => {
-                warn!(time = ?now.elapsed(), "workflow not found");
-                return Err(e);
-            }
-        };
-
-        // set the worker id
+        let mut workflow = planner::find_workflow_for_task(task, domain, system)
+            .inspect_err(|_| warn!(time = ?now.elapsed(), "workflow not found"))?;
         workflow.worker_id = *worker_id;
 
+        self.execute(workflow, state, now).await
+    }
+
+    /// Run a workflow to completion, returning the final state and status
+    ///
+    /// `state` is returned as is if the workflow does not update it
+    /// Execute a workflow found after searching since `search_start`
+    async fn execute(
+        self,
+        workflow: Workflow,
+        mut state: O,
+        search_start: Instant,
+    ) -> Result<(O, WorkflowStatus)>
+    where
+        O: State + DeserializeOwned + Send + Unpin + 'static,
+    {
         if workflow.is_empty() {
             debug!("nothing to do");
             return Ok((state, WorkflowStatus::Success));
         }
-        info!(time = ?now.elapsed(), "workflow found");
+        info!(time = ?search_start.elapsed(), "workflow found");
+
+        if !workflow.exceptions().is_empty() {
+            warn!("the following operations were ignored during planning");
+            for ignored in workflow.exceptions() {
+                warn!("{}", ignored.operation);
+                if let Some(reason) = ignored.reason.as_ref() {
+                    warn!("    reason: {reason}");
+                }
+            }
+        }
 
         if tracing::enabled!(tracing::Level::DEBUG) {
             debug!("will execute the following tasks:");
@@ -1283,20 +1101,17 @@ impl<O: State> Worker<O, Ready> {
         info!("executing workflow");
 
         let mut stream = std::pin::pin!(self.run_workflow(workflow));
-        let mut final_status = WorkflowStatus::Success;
-
         while let Some(event) = stream.next().await {
             match event? {
                 WorkerEvent::StateUpdated(new_state) => state = new_state,
                 WorkerEvent::WorkflowFinished(status) => {
                     info!(time = ?now.elapsed(), "workflow executed successfully");
-                    final_status = status;
-                    break;
+                    return Ok((state, status));
                 }
             }
         }
 
-        Ok((state, final_status))
+        Ok((state, WorkflowStatus::Success))
     }
 }
 
@@ -1304,8 +1119,8 @@ impl<O: State> Worker<O, Ready> {
 
 /// Shared state for workflow stream execution
 struct StreamState {
-    system_reader: Reader<System>,
-    system_writer: Writer<System>,
+    // the stream is the only writer, workflow tasks only read
+    system: Arc<RwLock<System>>,
     sensor_streams: StreamMap<PointerBuf, SensorStream>,
     sensor_router: SensorRouter,
 }
@@ -1315,46 +1130,26 @@ impl StreamState {
     fn new(system: System, sensor_router: SensorRouter) -> Result<Self> {
         // Create initial sensor subscriptions
         let mut sensor_streams = StreamMap::new();
-        let mut all_paths = Vec::new();
-        Self::collect_paths(system.inner_state(), Pointer::root(), &mut all_paths);
-        for path in all_paths {
-            Self::try_subscribe(&system, &path, &sensor_router, &mut sensor_streams)?;
+        if !sensor_router.is_empty() {
+            let mut all_paths = Vec::new();
+            Self::collect_paths(system.inner_state(), Pointer::root(), &mut all_paths);
+            for path in all_paths {
+                Self::try_subscribe(&system, &path, &sensor_router, &mut sensor_streams)?;
+            }
         }
 
-        let (system_reader, system_writer) = rw_lock(system);
-
         Ok(Self {
-            system_reader,
-            system_writer,
+            system: Arc::new(RwLock::new(system)),
             sensor_streams,
             sensor_router,
         })
     }
 
-    /// Helper function to extract all paths from a JSON value
+    /// Collect the paths of every descendant of a JSON value
     fn collect_paths(value: &Value, current_path: &Pointer, paths: &mut Vec<PointerBuf>) {
-        match value {
-            Value::Object(map) => {
-                for (key, v) in map {
-                    // create a new path and add it to the list
-                    let mut path = current_path.to_buf();
-                    path.push_back(key);
-                    paths.push(path.clone());
-
-                    Self::collect_paths(v, &path, paths);
-                }
-            }
-            Value::Array(arr) => {
-                for (i, v) in arr.iter().enumerate() {
-                    // create a new path and add it to the list
-                    let mut path = current_path.to_buf().clone();
-                    path.push_back(i);
-                    paths.push(path.clone());
-
-                    Self::collect_paths(v, &path, paths);
-                }
-            }
-            _ => {}
+        for (path, v) in children(current_path, value) {
+            paths.push(path.clone());
+            Self::collect_paths(v, &path, paths);
         }
     }
 
@@ -1365,8 +1160,7 @@ impl StreamState {
         sensor_router: &SensorRouter,
         sensor_streams: &mut StreamMap<PointerBuf, SensorStream>,
     ) -> Result<()> {
-        let path = pointer.to_buf();
-        if sensor_streams.contains_key(&path) {
+        if sensor_streams.contains_key(pointer) {
             return Ok(());
         }
 
@@ -1375,51 +1169,88 @@ impl StreamState {
             let context = Context::new().with_path(pointer).with_args(args);
             let stream = sensor.create_stream(system, &context)?;
 
-            sensor_streams.insert(path, stream);
+            sensor_streams.insert(pointer.to_buf(), stream);
             trace!(path = %pointer, "sensor subscription created");
         }
 
         Ok(())
     }
 
-    /// Update the state subscriptions based on the last patch
-    fn update(&mut self, system: &System, last_patch: &Patch) -> Result<()> {
-        let sensor_streams = &mut self.sensor_streams;
-        let sensor_router = &self.sensor_router;
-
-        // Remove subscriptions for deleted paths
-        let paths_to_remove: Vec<PointerBuf> = sensor_streams
+    /// Remove the sensor subscriptions for deleted paths and create subscriptions
+    /// for paths affected by the patch
+    fn update_subscriptions(
+        system: &System,
+        patch: &Patch,
+        sensor_router: &SensorRouter,
+        sensor_streams: &mut StreamMap<PointerBuf, SensorStream>,
+    ) -> Result<()> {
+        let removed: Vec<PointerBuf> = sensor_streams
             .keys()
             .filter(|path| path.resolve(system.inner_state()).is_err())
             .cloned()
             .collect();
-
-        for path in paths_to_remove {
+        for path in removed {
             sensor_streams.remove(&path);
             trace!(path = %path, "sensor subscription removed");
         }
 
-        // Create subscriptions for paths affected by the patch
-        for patch_op in last_patch.0.iter() {
-            // Ignored removed paths as those should have been taken care by
-            // the previous step
-            if matches!(patch_op, &PatchOperation::Remove { .. }) {
+        for patch_op in patch.iter() {
+            // removed paths were handled by the previous step
+            if matches!(patch_op, PatchOperation::Remove { .. }) {
                 continue;
             }
             let change_path = patch_op.path();
-
             if let Ok(value) = change_path.resolve(system.inner_state()) {
-                let mut new_paths = Vec::new();
+                let mut new_paths = vec![change_path.to_buf()];
                 Self::collect_paths(value, change_path, &mut new_paths);
-                new_paths.push(change_path.to_buf());
-
                 for path in new_paths {
-                    StreamState::try_subscribe(system, &path, sensor_router, sensor_streams)?;
+                    Self::try_subscribe(system, &path, sensor_router, sensor_streams)?;
                 }
             }
         }
 
         Ok(())
+    }
+
+    /// Apply a workflow patch to the system, update the sensor subscriptions and return the
+    /// new state
+    async fn apply<O: DeserializeOwned>(&mut self, patch: &Patch) -> Result<O> {
+        let mut system = self.system.write().await;
+        system.patch(patch)?;
+
+        // running tasks may read the new state while subscriptions are updated
+        let system = system.downgrade();
+        if !self.sensor_router.is_empty() {
+            Self::update_subscriptions(
+                &system,
+                patch,
+                &self.sensor_router,
+                &mut self.sensor_streams,
+            )?;
+        }
+
+        system.state::<O>()
+    }
+
+    /// Write a sensor value to the system and return the new state
+    ///
+    /// Sensor writes do not change the sensor subscriptions, only workflow patches do
+    async fn apply_sensor<O: DeserializeOwned>(
+        &mut self,
+        path: PointerBuf,
+        value: Value,
+    ) -> Result<O> {
+        let patch = Patch(vec![PatchOperation::Replace(ReplaceOperation {
+            path,
+            value,
+        })]);
+        let mut system = self.system.write().await;
+        // a failure to patch the state here probably means there is a conflict
+        // between sensors (i.e. two sensors writing to the same path)
+        system
+            .patch(&patch)
+            .map_err(|e| Error::runtime(format!("sensor conflict: {e}")))?;
+        system.state::<O>()
     }
 }
 
@@ -1449,18 +1280,17 @@ where
 
         // Create patch channel and spawn workflow task
         let (patch_tx, mut patch_rx) = channel::<Patch>(100);
-        let system_reader = state.system_reader.clone();
-        let interrupt = Interrupt::new();
+        let system = Arc::clone(&state.system);
+        let interrupt = CancellationToken::new();
         let workflow_interrupt = interrupt.clone();
         let workflow_handle = tokio::spawn(async move {
-            workflow.execute(&system_reader, patch_tx, workflow_interrupt).await
+            workflow.execute(&system, patch_tx, workflow_interrupt).await
         }.instrument(current_span));
 
         // make sure that returning from this function or
         // dropping the stream interrupts the workflow that is running in a separate
         // task
-        let drop_interrupt = AutoInterrupt::from(interrupt);
-        let interrupt = drop_interrupt.clone();
+        let _drop_guard = interrupt.clone().drop_guard();
 
         // Phase 1: Executing loop - poll patches and sensors concurrently
         loop {
@@ -1477,69 +1307,14 @@ where
                 WorkflowEvent::Patch(mut msg) => {
                     let patch = std::mem::take(&mut msg.data);
                     trace!(received=%patch);
+                    let new_state = state.apply(&patch).await;
 
-                    // Apply patch to system
-                    let (state_result, system_copy) = {
-                        let mut system = state.system_writer.write().await;
-                        if let Err(e) = system.patch(&patch) {
-                            return Err(e)?;
-                        } else {
-                            let system_copy = system.clone();
-                            (system.state::<O>(), system_copy)
-                        }
-                    };
-                    trace!("patch successful");
-
-                    // Update sensor subscriptions
-                    let update_sensors_res = state.update(&system_copy, &patch);
-
-                    // allow the workflow to resume once the patch succeeds
+                    // allow the workflow to resume once the patch is applied
                     msg.ack();
-
-
-                    // Update sensor subscriptions
-                    if let Err(e) = update_sensors_res {
-                        return Err(e)?;
-                    } else {
-                        match state_result {
-                            Ok(new_state) => yield WorkerEvent::StateUpdated(new_state),
-                            Err(e) => {
-                                return Err(e)?;
-                            }
-                        }
-                    }
+                    yield WorkerEvent::StateUpdated(new_state?);
                 },
-                WorkflowEvent::Sensor(path, result) => {
-                    match result {
-                        Ok(value) => {
-                            let patch = Patch(vec![PatchOperation::Replace(ReplaceOperation {
-                                path: path.clone(),
-                                value,
-                            })]);
-
-                            let state_result = {
-                                let mut system = state.system_writer.write().await;
-                                // a failure to patch the state here probably means there is a
-                                // conflict between sensors (i.e. two sensors writing to the same
-                                // path)
-                                if let Err(e) = system.patch(&patch).map_err(|e| Error::runtime(format!("sensor conflict: {e}"))) {
-                                    return Err(e)?;
-                                } else {
-                                    system.state::<O>()
-                                }
-                            };
-
-                            match state_result {
-                                Ok(new_state) => yield WorkerEvent::StateUpdated(new_state),
-                                Err(e) => {
-                                    return Err(e)?;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            return Err(e)?;
-                        }
-                    }
+                WorkflowEvent::Sensor(path, value) => {
+                    yield WorkerEvent::StateUpdated(state.apply_sensor(path, value?).await?);
                 },
             }
         };
@@ -1548,12 +1323,12 @@ where
         let workflow_status = workflow_handle.await;
 
         match workflow_status {
-            Ok(Ok(InnerWorkflowStatus::Completed)) => {
+            Ok(Ok(ExecutionStatus::Completed)) => {
                 yield WorkerEvent::WorkflowFinished(WorkflowStatus::Success);
             }
             // this is unreachable, since the workflow is only interrupted by
             // dropping the stream, in which case the status will never be evaluated
-            Ok(Ok(InnerWorkflowStatus::Interrupted)) => unreachable!(),
+            Ok(Ok(ExecutionStatus::Interrupted)) => unreachable!(),
             Ok(Err(agg_err)) => {
                 let AggregateError(all) = agg_err;
                 let mut recoverable = Vec::new();
@@ -1564,6 +1339,9 @@ where
                         ErrorKind::Runtime | ErrorKind::ConditionNotMet => {
                             recoverable.push(e);
                         }
+                        // The Worker was built without a resource a job needs. This is a
+                        // configuration error the caller must fix, not a mahler bug.
+                        ErrorKind::MissingResource => Err(e)?,
                         _ => other.push(e),
                     }
                 }
@@ -1593,7 +1371,10 @@ where
     }
 }
 
-fn listen_stream<O>(mut state: StreamState, interrupt: Interrupt) -> impl Stream<Item = Result<O>>
+fn listen_stream<O>(
+    mut state: StreamState,
+    interrupt: CancellationToken,
+) -> impl Stream<Item = Result<O>>
 where
     O: State + DeserializeOwned + Unpin + Send + 'static,
 {
@@ -1601,1393 +1382,17 @@ where
         loop {
             let (path, result) = tokio::select! {
                 biased;
-                _ = interrupt.wait() => break,
+                _ = interrupt.cancelled() => break,
                 sensor_result = state.sensor_streams.next() => match sensor_result {
                     Some((path, result)) => (path, result),
                     _ => break
                 },
             };
 
-            match result {
-                Ok(value) => {
-                    let patch = Patch(vec![PatchOperation::Replace(ReplaceOperation {
-                        path: path.clone(),
-                        value,
-                    })]);
-
-                    let state_result = {
-                        let mut system = state.system_writer.write().await;
-                        if let Err(e) = system
-                            .patch(&patch)
-                            .map_err(|e| Error::runtime(format!("sensor conflict: {e}")))
-                        {
-                            return Err(e)?;
-                        } else {
-                            system.state::<O>()
-                        }
-                    };
-
-                    match state_result {
-                        Ok(new_state) => yield new_state,
-                        Err(e) => {
-                            return Err(e)?;
-                        }
-                    }
-                }
-                Err(e) => {
-                    return Err(e)?;
-                }
-            }
+            yield state.apply_sensor(path, result?).await?;
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use super::*;
-    use crate::extract::{SystemTarget, Target, View};
-    use crate::job::*;
-    use crate::task::*;
-    use serde::{Deserialize, Serialize};
-    use tokio::time::sleep;
-    use tracing_subscriber::fmt::format::FmtSpan;
-    use tracing_subscriber::{prelude::*, EnvFilter};
-
-    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-    struct Counters(HashMap<String, i32>);
-
-    impl State for Counters {
-        type Target = Self;
-    }
-
-    fn plus_one(mut counter: View<i32>, Target(tgt): Target<i32>) -> IO<i32> {
-        if *counter < tgt {
-            // Modify the counter if we are below target
-            *counter += 1;
-        }
-
-        // Return the updated counter. The I/O part of the
-        // effect will only be called if the job is chosen
-        // in the workflow which will only happens if there are
-        // changes
-        with_io(counter, |counter| async {
-            sleep(Duration::from_millis(10)).await;
-            Ok(counter)
-        })
-    }
-
-    fn buggy_plus_one(mut counter: View<i32>, Target(tgt): Target<i32>) -> View<i32> {
-        if *counter < tgt {
-            // This is the wrong operation
-            *counter -= 1;
-        }
-
-        counter
-    }
-
-    fn init() {
-        tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .pretty()
-                    .with_target(false)
-                    .with_thread_names(true)
-                    .with_thread_ids(true)
-                    .with_line_number(true)
-                    .with_span_events(FmtSpan::NEW | FmtSpan::CLOSE),
-            )
-            .with(EnvFilter::from_default_env())
-            .try_init()
-            .unwrap_or(());
-    }
-
-    #[tokio::test]
-    async fn test_worker_complex_state() {
-        init();
-        let worker = Worker::new()
-            .job("/{counter}", update(plus_one))
-            .initial_state(Counters(HashMap::from([
-                ("one".to_string(), 0),
-                ("two".to_string(), 0),
-            ])));
-
-        let (state, status) = worker
-            .seek_target(Counters(HashMap::from([
-                ("one".to_string(), 2),
-                ("two".to_string(), 0),
-            ])))
-            .await
-            .unwrap();
-
-        assert_eq!(status, SeekStatus::Success);
-        assert_eq!(
-            state,
-            Counters(HashMap::from([
-                ("one".to_string(), 2),
-                ("two".to_string(), 0),
-            ]))
-        );
-    }
-
-    #[tokio::test]
-    async fn test_worker_find_and_run_separately() {
-        use std::pin::pin;
-
-        init();
-        let worker = Worker::new()
-            .job("/{counter}", update(plus_one))
-            .initial_state(Counters(HashMap::from([
-                ("one".to_string(), 0),
-                ("two".to_string(), 0),
-            ])))
-            .unwrap();
-
-        let workflow = worker
-            .find_workflow(Counters(HashMap::from([
-                ("one".to_string(), 2),
-                ("two".to_string(), 0),
-            ])))
-            .unwrap()
-            .unwrap();
-
-        // Run the workflow stream to completion
-        let mut state = worker.state().unwrap();
-        let mut status = WorkflowStatus::Success;
-        {
-            let mut stream = pin!(worker.run_workflow(workflow));
-            while let Some(event) = stream.next().await {
-                match event.unwrap() {
-                    WorkerEvent::StateUpdated(new_state) => state = new_state,
-                    WorkerEvent::WorkflowFinished(last_status) => {
-                        status = last_status;
-                        break;
-                    }
-                }
-            }
-        }
-
-        assert_eq!(status, WorkflowStatus::Success);
-        assert_eq!(
-            state,
-            Counters(HashMap::from([
-                ("one".to_string(), 2),
-                ("two".to_string(), 0),
-            ]))
-        );
-    }
-
-    #[tokio::test]
-    #[should_panic]
-    async fn test_worker_workflow_mismatch_should_fail() {
-        init();
-        let worker = Worker::new()
-            .job("/{counter}", update(plus_one))
-            .initial_state(Counters(HashMap::from([
-                ("one".to_string(), 0),
-                ("two".to_string(), 0),
-            ])))
-            .unwrap();
-
-        let workflow = worker
-            .find_workflow(Counters(HashMap::from([
-                ("one".to_string(), 2),
-                ("two".to_string(), 0),
-            ])))
-            .unwrap()
-            .unwrap();
-
-        // Create a different worker
-        let worker = Worker::new()
-            .job("/{counter}", update(plus_one))
-            .initial_state(Counters(HashMap::from([
-                ("one".to_string(), 0),
-                ("two".to_string(), 0),
-            ])))
-            .unwrap();
-
-        // This will panic
-        let _ = worker.run_workflow(workflow);
-    }
-
-    #[tokio::test]
-    async fn test_worker_bug() {
-        init();
-        let worker = Worker::new()
-            .job("", update(buggy_plus_one))
-            .initial_state(0)
-            .unwrap();
-
-        let err = worker.seek_target(2).await.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::PlanningOverflow);
-    }
-
-    #[tokio::test]
-    async fn test_stream_yields_state_updates() {
-        use std::pin::pin;
-
-        init();
-        let worker = Worker::new()
-            .job("", update(plus_one))
-            .initial_state(0)
-            .unwrap();
-
-        let workflow = worker.find_workflow(2).unwrap().unwrap();
-
-        // Collect all state updates from the stream
-        let mut results = Vec::new();
-        {
-            let mut stream = pin!(worker.run_workflow(workflow));
-            while let Some(event) = stream.next().await {
-                match event.unwrap() {
-                    WorkerEvent::StateUpdated(state) => {
-                        results.push(state);
-                    }
-                    WorkerEvent::WorkflowFinished(status) => {
-                        assert_eq!(status, WorkflowStatus::Success);
-                        break;
-                    }
-                }
-            }
-        }
-
-        assert_eq!(results, vec![1, 2]);
-    }
-
-    #[tokio::test]
-    async fn test_stream_with_no_sensors_closes_on_completion() {
-        use std::pin::pin;
-
-        init();
-        let worker = Worker::new()
-            .job("", update(plus_one))
-            .initial_state(0)
-            .unwrap();
-
-        let workflow = worker.find_workflow(1).unwrap().unwrap();
-        let mut event_count = 0;
-        {
-            let mut stream = pin!(worker.run_workflow(workflow));
-            while let Some(event) = stream.next().await {
-                event_count += 1;
-                if let WorkerEvent::WorkflowFinished(status) = event.unwrap() {
-                    assert_eq!(status, WorkflowStatus::Success);
-                }
-            }
-        }
-
-        // Should have: StateUpdated, WorkflowComplete
-        assert_eq!(event_count, 2);
-    }
-
-    #[tokio::test]
-    async fn test_view_flush_propagates_to_stream() {
-        use std::pin::pin;
-
-        init();
-
-        // Create a job that flushes intermediate changes
-        fn plus_four(mut counter: View<i32>, Target(tgt): Target<i32>) -> IO<i32, Error> {
-            let initial = *counter;
-            if tgt - *counter >= 4 {
-                *counter += 4;
-            }
-
-            with_io(counter, move |mut counter| async move {
-                // reset counter
-                *counter = initial;
-
-                // Simulate a long-running task with multiple flushes
-                for _ in 0..3 {
-                    *counter += 1;
-                    counter.flush().await?;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                // one more change after progress reports
-                *counter += 1;
-                Ok(counter)
-            })
-        }
-
-        let worker = Worker::new()
-            .job("", update(plus_four))
-            .initial_state(0)
-            .unwrap();
-        let workflow = worker.find_workflow(4).unwrap().unwrap();
-
-        let mut results = Vec::new();
-        {
-            let mut stream = pin!(worker.run_workflow(workflow));
-            while let Some(event) = stream.next().await {
-                match event.unwrap() {
-                    WorkerEvent::StateUpdated(state) => {
-                        results.push(state);
-                    }
-                    WorkerEvent::WorkflowFinished(status) => {
-                        assert_eq!(status, WorkflowStatus::Success);
-                        break;
-                    }
-                }
-            }
-        }
-
-        // We should see intermediate states from flushes: 1, 2, 3, 4
-        assert!(
-            results.len() >= 4,
-            "Expected at least 4 updates, got {}: {:?}",
-            results.len(),
-            &results
-        );
-
-        assert_eq!(results[0], 1);
-        assert_eq!(results[1], 2);
-        assert_eq!(results[2], 3);
-        assert_eq!(results[3], 4);
-    }
-
-    #[tokio::test]
-    async fn test_flushed_changes_rollback_on_error() {
-        use std::pin::pin;
-
-        init();
-
-        // Create a job that flushes changes then fails
-        fn failing_after_flush(mut counter: View<i32>, Target(tgt): Target<i32>) -> IO<i32, Error> {
-            let initial = *counter;
-            if tgt - *counter >= 4 {
-                *counter += 4;
-            }
-
-            with_io(counter, move |mut counter| async move {
-                // reset counter
-                *counter = initial;
-
-                // Simulate a long-running task with multiple flushes
-                for _ in 0..3 {
-                    *counter += 1;
-                    counter.flush().await?;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-
-                // Return an error before the final flush
-                Err(Error::runtime("simulated error"))
-            })
-        }
-
-        let worker = Worker::new()
-            .job("", update(failing_after_flush))
-            .initial_state(0)
-            .unwrap();
-
-        let workflow = worker.find_workflow(4).unwrap().unwrap();
-        let mut results = Vec::new();
-        let mut final_status = WorkflowStatus::Success;
-        {
-            let mut stream = pin!(worker.run_workflow(workflow));
-            while let Some(event) = stream.next().await {
-                match event.unwrap() {
-                    WorkerEvent::StateUpdated(state) => {
-                        results.push(state);
-                    }
-                    WorkerEvent::WorkflowFinished(status) => {
-                        final_status = status;
-                        break;
-                    }
-                }
-            }
-        }
-
-        assert!(matches!(final_status, WorkflowStatus::Aborted(_)));
-
-        assert!(
-            results.len() >= 4,
-            "Expected at least 4 updates, got {}: {:?}",
-            results.len(),
-            &results
-        );
-
-        // We should see the intermediate results before the roll-back
-        assert_eq!(results[0], 1);
-        assert_eq!(results[1], 2);
-        assert_eq!(results[2], 3);
-        assert_eq!(results[3], 0); // rollback
-    }
-
-    // ==================== Sensor Tests ====================
-    // Note: Sensor updates during workflow execution are delivered through the stream.
-    // Sensors are only polled during active workflow execution.
-
-    #[tokio::test]
-    async fn test_sensor_updates_during_workflow() {
-        use std::pin::pin;
-
-        init();
-
-        // Simple state with just temperature
-        #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
-        struct TempState {
-            temperature: i32,
-            target_val: i32,
-        }
-
-        impl State for TempState {
-            type Target = Self;
-        }
-
-        fn update_target(
-            mut state: View<TempState>,
-            Target(tgt): Target<TempState>,
-        ) -> IO<TempState> {
-            if state.target_val != tgt.target_val {
-                state.target_val = tgt.target_val;
-            }
-
-            with_io(state, |state| async move {
-                // Sleep to give sensor time to emit updates
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                Ok(state)
-            })
-        }
-
-        let worker: Worker<TempState, _> = Worker::new()
-            .job("", update(update_target))
-            .sensor("/temperature", || {
-                async_stream::stream! {
-                    for temp in [25, 26, 27] {
-                        yield temp;
-                        tokio::time::sleep(Duration::from_millis(30)).await;
-                    }
-                }
-            })
-            .initial_state(TempState {
-                temperature: 20,
-                target_val: 0,
-            })
-            .unwrap();
-
-        let workflow = worker
-            .find_workflow(TempState {
-                temperature: 20,
-                target_val: 1,
-            })
-            .unwrap()
-            .unwrap();
-        // Collect temperature updates during workflow execution
-        let mut temp_updates = Vec::new();
-        {
-            let mut stream = pin!(worker.run_workflow(workflow));
-            while let Some(event) = stream.next().await {
-                match event.unwrap() {
-                    WorkerEvent::StateUpdated(state) => {
-                        temp_updates.push(state.temperature);
-                    }
-                    WorkerEvent::WorkflowFinished(_) => {
-                        break;
-                    }
-                }
-            }
-        }
-
-        // We should see sensor updates interleaved with workflow execution
-        assert!(
-            !temp_updates.is_empty(),
-            "Expected some temperature updates, got none"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_sensor_initial_subscription_for_existing_state() {
-        use std::pin::pin;
-
-        init();
-
-        // Tests that sensors are created for paths that exist at startup
-        #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
-        struct InnerClimate {
-            temperature: i32,
-            humidity: i32,
-            target: i32,
-        }
-
-        impl State for InnerClimate {
-            type Target = Self;
-        }
-
-        fn update_target(
-            mut state: View<InnerClimate>,
-            Target(tgt): Target<InnerClimate>,
-        ) -> IO<InnerClimate> {
-            if state.target != tgt.target {
-                state.target = tgt.target;
-            }
-
-            with_io(state, |state| async move {
-                // Sleep to give sensors time to emit
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                Ok(state)
-            })
-        }
-
-        // Track which sensors were created
-        let created = Arc::new(tokio::sync::RwLock::new(Vec::new()));
-
-        let created_temp = Arc::clone(&created);
-        let temp_sensor = move || {
-            let created = Arc::clone(&created_temp);
-            async_stream::stream! {
-                {
-                    let mut c = created.write().await;
-                    c.push("temperature".to_string());
-                }
-                yield 25;
-            }
-        };
-
-        let created_humid = Arc::clone(&created);
-        let humidity_sensor = move || {
-            let created = Arc::clone(&created_humid);
-            async_stream::stream! {
-                {
-                    let mut c = created.write().await;
-                    c.push("humidity".to_string());
-                }
-                yield 60;
-            }
-        };
-
-        let worker: Worker<InnerClimate, _> = Worker::new()
-            .job("", update(update_target))
-            .sensor("/temperature", temp_sensor)
-            .sensor("/humidity", humidity_sensor)
-            .initial_state(InnerClimate {
-                temperature: 20,
-                humidity: 50,
-                target: 0,
-            })
-            .unwrap();
-
-        let workflow = worker
-            .find_workflow(InnerClimate {
-                temperature: 20,
-                humidity: 50,
-                target: 1,
-            })
-            .unwrap()
-            .unwrap();
-
-        // Trigger a workflow to activate sensors
-        {
-            let mut stream = pin!(worker.run_workflow(workflow));
-            while let Some(event) = stream.next().await {
-                if matches!(event.unwrap(), WorkerEvent::WorkflowFinished { .. }) {
-                    break;
-                }
-            }
-        }
-
-        // Check that sensors were created
-        let created = created.read().await;
-        assert!(
-            created.contains(&"temperature".to_string()),
-            "temperature sensor not created"
-        );
-        assert!(
-            created.contains(&"humidity".to_string()),
-            "humidity sensor not created"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_stream_continues_reporting_sensors_after_workflow_completes() {
-        use std::pin::pin;
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
-        init();
-
-        #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
-        struct SensorState {
-            value: i32,
-            target_val: i32,
-        }
-
-        impl State for SensorState {
-            type Target = Self;
-        }
-
-        fn update_target(
-            mut state: View<SensorState>,
-            Target(tgt): Target<SensorState>,
-        ) -> View<SensorState> {
-            if state.target_val != tgt.target_val {
-                state.target_val = tgt.target_val;
-            }
-            state
-        }
-
-        // Sensor that emits values continuously
-        let sensor_emit_count = Arc::new(AtomicUsize::new(0));
-        let sensor_emit_count_clone = Arc::clone(&sensor_emit_count);
-
-        let worker: Worker<SensorState, _> = Worker::new()
-            .job("", update(update_target))
-            .sensor("/value", move || {
-                let count = Arc::clone(&sensor_emit_count_clone);
-                async_stream::stream! {
-                    for i in 1..=5 {
-                        count.fetch_add(1, AtomicOrdering::SeqCst);
-                        yield i * 10;
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                }
-            })
-            .initial_state(SensorState {
-                value: 0,
-                target_val: 0,
-            })
-            .unwrap();
-
-        let interrupt = Interrupt::new();
-        let interrupt_clone = interrupt.clone();
-
-        // Collect all state updates
-        let mut updates_before_complete = Vec::new();
-        let mut updates_after_complete = Vec::new();
-        let mut workflow_completed = false;
-
-        let workflow = worker
-            .find_workflow(SensorState {
-                value: 0,
-                target_val: 1,
-            })
-            .unwrap()
-            .unwrap();
-        {
-            let mut stream = pin!(worker.run_workflow(workflow));
-
-            // Collect updates, continuing after WorkflowComplete
-            while let Some(event) = stream.next().await {
-                match event.unwrap() {
-                    WorkerEvent::StateUpdated(state) => {
-                        if workflow_completed {
-                            updates_after_complete.push(state.value);
-                        } else {
-                            updates_before_complete.push(state.value);
-                        }
-                    }
-                    WorkerEvent::WorkflowFinished(status) => {
-                        assert_eq!(status, WorkflowStatus::Success);
-                        workflow_completed = true;
-                        // Continue polling to get more sensor updates
-                        // Set interrupt after getting a few more updates
-                        let interrupt = interrupt_clone.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(80)).await;
-                            interrupt.trigger();
-                        });
-                    }
-                }
-            }
-        }
-
-        assert!(workflow_completed, "Workflow should have completed");
-        assert!(
-            !updates_after_complete.is_empty(),
-            "Expected sensor updates after workflow completion, got none. \
-             Before: {:?}, After: {:?}",
-            updates_before_complete,
-            updates_after_complete
-        );
-
-        // Verify sensor continued emitting after workflow completed
-        let total_emits = sensor_emit_count.load(AtomicOrdering::SeqCst);
-        assert!(
-            total_emits >= 2,
-            "Expected sensor to emit multiple times, got {}",
-            total_emits
-        );
-    }
-
-    #[tokio::test]
-    async fn test_workflow_interrupted_when_stream_dropped() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-
-        init();
-
-        #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
-        struct SlowState {
-            value: i32,
-        }
-
-        impl State for SlowState {
-            type Target = Self;
-        }
-
-        // Track how many tasks actually completed their IO
-        let tasks_completed = Arc::new(AtomicUsize::new(0));
-        let tasks_started = Arc::new(AtomicUsize::new(0));
-        let workflow_was_interrupted = Arc::new(AtomicBool::new(false));
-
-        let tasks_completed_clone = Arc::clone(&tasks_completed);
-        let tasks_started_clone = Arc::clone(&tasks_started);
-
-        fn slow_increment(
-            mut state: View<SlowState>,
-            Target(tgt): Target<SlowState>,
-            tasks_started: Arc<AtomicUsize>,
-            tasks_completed: Arc<AtomicUsize>,
-        ) -> IO<SlowState> {
-            if state.value < tgt.value {
-                state.value += 1;
-            }
-
-            with_io(state, move |state| {
-                let started = tasks_started;
-                let completed = tasks_completed;
-                async move {
-                    started.fetch_add(1, AtomicOrdering::SeqCst);
-                    // Long sleep to simulate slow IO
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    completed.fetch_add(1, AtomicOrdering::SeqCst);
-                    Ok(state)
-                }
-            })
-        }
-
-        let worker: Worker<SlowState, _> = Worker::new()
-            .job(
-                "",
-                update({
-                    let started = Arc::clone(&tasks_started_clone);
-                    let completed = Arc::clone(&tasks_completed_clone);
-                    move |state: View<SlowState>, tgt: Target<SlowState>| {
-                        slow_increment(state, tgt, Arc::clone(&started), Arc::clone(&completed))
-                    }
-                }),
-            )
-            .initial_state(SlowState { value: 0 })
-            .unwrap();
-
-        let workflow = worker
-            .find_workflow(SlowState { value: 5 })
-            .unwrap()
-            .unwrap();
-        // Start seeking a target that requires multiple slow tasks
-        let workflow_was_interrupted_clone = Arc::clone(&workflow_was_interrupted);
-        {
-            use std::pin::pin;
-
-            let mut stream = pin!(worker.run_workflow(workflow));
-
-            // Wait for at least one task to start
-            while tasks_started.load(AtomicOrdering::SeqCst) == 0 {
-                // Poll the stream to start the workflow
-                if let Some(event) = stream.next().await {
-                    if let WorkerEvent::WorkflowFinished(status) = event.unwrap() {
-                        if status == WorkflowStatus::Success {
-                            workflow_was_interrupted_clone.store(true, AtomicOrdering::SeqCst);
-                        }
-                        break;
-                    }
-                }
-            }
-
-            // Drop the stream while tasks are still running
-            // (stream goes out of scope here)
-        }
-
-        // Give some time for any in-flight tasks to potentially complete
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let started = tasks_started.load(AtomicOrdering::SeqCst);
-        let completed = tasks_completed.load(AtomicOrdering::SeqCst);
-
-        // The workflow should have been interrupted - not all 5 tasks should complete
-        assert!(
-            completed < 5,
-            "Expected workflow to be interrupted before all tasks completed. \
-             Started: {}, Completed: {}",
-            started,
-            completed
-        );
-    }
-
-    fn plus_two(counter: View<i32>, tgt: Target<i32>) -> Vec<Task> {
-        if *tgt - *counter < 2 {
-            // Returning an empty result tells the planner
-            // the task is not applicable to reach the target
-            return vec![];
-        }
-
-        vec![plus_one.with_target(*tgt), plus_one.with_target(*tgt)]
-    }
-
-    // ==================== Hook Tests ====================
-
-    #[test]
-    fn test_hooks_appended_in_registration_order() {
-        use crate::dag::{seq, Dag};
-
-        init();
-
-        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-        struct MyState {
-            value: i32,
-            needs_cleanup: bool,
-            needs_sync: bool,
-        }
-
-        impl State for MyState {
-            type Target = Self;
-        }
-
-        fn increment(mut state: View<MyState>, Target(tgt): Target<MyState>) -> View<MyState> {
-            if state.value < tgt.value {
-                state.value += 1;
-            }
-            state
-        }
-
-        fn do_cleanup(mut state: View<MyState>) -> Option<View<MyState>> {
-            if !state.needs_cleanup {
-                // Return None to signal ConditionNotMet
-                return None;
-            }
-            state.needs_cleanup = false;
-            Some(state)
-        }
-
-        fn do_sync(mut state: View<MyState>) -> Option<View<MyState>> {
-            if !state.needs_sync {
-                return None;
-            }
-            state.needs_sync = false;
-            Some(state)
-        }
-
-        let worker = Worker::new()
-            .job("", update(increment))
-            .hook(do_cleanup)
-            .hook(do_sync)
-            .initial_state(MyState {
-                value: 0,
-                needs_cleanup: true,
-                needs_sync: true,
-            })
-            .unwrap();
-
-        let workflow = worker
-            .find_workflow(MyState {
-                value: 2,
-                needs_cleanup: true,
-                needs_sync: true,
-            })
-            .unwrap()
-            .unwrap();
-
-        // The hooks should appear after the main workflow tasks, in registration order
-        let expected: Dag<&str> = seq!(
-            "mahler::worker::tests::test_hooks_appended_in_registration_order::increment()",
-            "mahler::worker::tests::test_hooks_appended_in_registration_order::increment()",
-            "mahler::worker::tests::test_hooks_appended_in_registration_order::do_cleanup()",
-            "mahler::worker::tests::test_hooks_appended_in_registration_order::do_sync()",
-        );
-
-        assert_eq!(workflow.to_string(), expected.to_string());
-    }
-
-    #[test]
-    fn test_hook_with_description() {
-        use crate::dag::{seq, Dag};
-
-        init();
-
-        fn do_sync(mut counter: View<i32>) -> Option<View<i32>> {
-            if *counter == 0 {
-                return None;
-            }
-            *counter = 0;
-            Some(counter)
-        }
-
-        let worker = Worker::new()
-            .hook(do_sync.with_description(|| "sync the counter"))
-            .initial_state(1)
-            .unwrap();
-
-        let workflow = worker.find_workflow(1).unwrap().unwrap();
-
-        let expected: Dag<&str> = seq!("sync the counter");
-
-        assert_eq!(workflow.to_string(), expected.to_string());
-    }
-
-    #[test]
-    fn test_hook_skipped_when_condition_not_met() {
-        init();
-
-        // condition is never met for a positive counter
-        fn skipped_hook(mut counter: View<i32>) -> Option<View<i32>> {
-            if *counter >= 0 {
-                // Return None to signal ConditionNotMet
-                return None;
-            }
-            *counter = 0;
-            Some(counter)
-        }
-
-        fn reset(mut counter: View<i32>) -> Option<View<i32>> {
-            if *counter > 0 {
-                *counter = 0;
-                return Some(counter);
-            }
-            None
-        }
-
-        let worker = Worker::new()
-            .job("", update(plus_one))
-            .hook(skipped_hook)
-            .hook(reset)
-            .initial_state(0)
-            .unwrap();
-
-        let workflow = worker.find_workflow(2).unwrap().unwrap();
-
-        let workflow_str = workflow.to_string();
-        assert!(
-            !workflow_str.contains("skipped_hook"),
-            "hook with unmet condition should be skipped: {workflow_str}",
-        );
-        assert!(
-            workflow_str.contains("reset"),
-            "hook with met condition should still be planned: {workflow_str}",
-        );
-    }
-
-    #[test]
-    fn test_hook_that_does_not_clear_trigger_is_planned_on_every_apply() {
-        init();
-
-        // the condition is met and the hook state changes do not clear it,
-        // so the hook runs on every apply
-        fn every_apply_hook(counter: View<i32>) -> Option<View<i32>> {
-            if *counter > 0 {
-                return Some(counter);
-            }
-            None
-        }
-
-        let worker = Worker::new()
-            .job("", update(plus_one))
-            .hook(every_apply_hook)
-            .initial_state(1)
-            .unwrap();
-
-        // the hook is planned exactly once per apply, even on a no-op apply
-        let workflow = worker.find_workflow(1).unwrap().unwrap();
-        let workflow_str = workflow.to_string();
-        assert_eq!(
-            workflow_str.matches("every_apply_hook").count(),
-            1,
-            "hook should be planned exactly once per apply: {workflow_str}",
-        );
-
-        // a subsequent apply plans the hook again
-        let workflow = worker.find_workflow(2).unwrap().unwrap();
-        let workflow_str = workflow.to_string();
-        assert_eq!(
-            workflow_str.matches("every_apply_hook").count(),
-            1,
-            "hook should be planned again on the next apply: {workflow_str}",
-        );
-    }
-
-    #[test]
-    fn test_hooks_planned_when_workflow_is_empty() {
-        init();
-
-        fn reset(mut counter: View<i32>) -> Option<View<i32>> {
-            if *counter > 0 {
-                *counter = 0;
-                return Some(counter);
-            }
-            None
-        }
-
-        let worker = Worker::new()
-            .job("", update(plus_one))
-            .hook(reset)
-            .initial_state(2)
-            .unwrap();
-
-        // the target is already met, but the pending hook is still planned
-        let workflow = worker.find_workflow(2).unwrap().unwrap();
-        let workflow_str = workflow.to_string();
-        assert!(
-            workflow_str.contains("reset"),
-            "pending hook should be planned on an empty workflow: {workflow_str}",
-        );
-
-        // find_plan does not include hooks
-        let workflow = worker.find_plan(2).unwrap().unwrap();
-        assert!(workflow.is_empty());
-    }
-
-    #[test]
-    fn test_find_plan_does_not_include_hooks() {
-        init();
-
-        fn reset(mut counter: View<i32>) -> Option<View<i32>> {
-            if *counter > 0 {
-                *counter = 0;
-                return Some(counter);
-            }
-            None
-        }
-
-        let worker = Worker::new()
-            .job("", update(plus_one))
-            .hook(reset)
-            .initial_state(0)
-            .unwrap();
-
-        let workflow = worker.find_plan(2).unwrap().unwrap();
-
-        let workflow_str = workflow.to_string();
-        assert!(
-            !workflow_str.contains("reset"),
-            "find_workflow should not include hooks: {workflow_str}",
-        );
-    }
-
-    #[test]
-    fn test_no_hooks_when_not_configured() {
-        use crate::dag::{seq, Dag};
-
-        init();
-
-        let worker = Worker::new()
-            .job("", update(plus_one))
-            .initial_state(0)
-            .unwrap();
-
-        let workflow = worker.find_workflow(2).unwrap().unwrap();
-
-        let expected: Dag<&str> = seq!(
-            "mahler::worker::tests::plus_one()",
-            "mahler::worker::tests::plus_one()",
-        );
-        assert_eq!(workflow.to_string(), expected.to_string());
-    }
-
-    #[test]
-    fn test_no_hooks_when_no_plan_found() {
-        init();
-
-        fn noop() {}
-
-        let worker: Worker<i32, _> = Worker::new().hook(noop).initial_state(0).unwrap();
-
-        // No jobs registered, so no workflow can reach the target
-        let workflow = worker.find_workflow(1).unwrap();
-        assert!(workflow.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_hooks_executed_in_registration_order() {
-        init();
-
-        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-        struct MyState {
-            value: i32,
-            needs_cleanup: bool,
-            needs_sync: bool,
-        }
-
-        impl State for MyState {
-            type Target = Self;
-        }
-
-        fn increment(mut state: View<MyState>, Target(tgt): Target<MyState>) -> IO<MyState> {
-            if state.value < tgt.value {
-                state.value += 1;
-            }
-
-            with_io(state, |state| async { Ok(state) })
-        }
-
-        fn add_hundred(mut state: View<MyState>) -> Option<View<MyState>> {
-            if !state.needs_cleanup {
-                return None;
-            }
-            state.needs_cleanup = false;
-            state.value += 100;
-            Some(state)
-        }
-
-        fn double(mut state: View<MyState>) -> Option<View<MyState>> {
-            if !state.needs_sync {
-                return None;
-            }
-            state.needs_sync = false;
-            state.value *= 2;
-            Some(state)
-        }
-
-        let worker = Worker::new()
-            .job("", update(increment))
-            .hook(add_hundred)
-            .hook(double)
-            .initial_state(MyState {
-                value: 0,
-                needs_cleanup: true,
-                needs_sync: true,
-            })
-            .unwrap();
-
-        let (state, status) = worker
-            .seek_target(MyState {
-                value: 2,
-                needs_cleanup: true,
-                needs_sync: true,
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(status, SeekStatus::Success);
-        // hooks run after the main tasks and in registration order: (2 + 100) * 2
-        assert_eq!(
-            state,
-            MyState {
-                value: 204,
-                needs_cleanup: false,
-                needs_sync: false,
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn test_hooks_run_on_noop_apply() {
-        init();
-
-        fn reset(mut counter: View<i32>) -> Option<View<i32>> {
-            if *counter > 0 {
-                *counter = 0;
-                return Some(counter);
-            }
-            None
-        }
-
-        let worker = Worker::new()
-            .job("", update(plus_one))
-            .hook(reset)
-            .initial_state(2)
-            .unwrap();
-
-        // the target is already met, but the pending hook still runs
-        let (state, status) = worker.seek_target(2).await.unwrap();
-        assert_eq!(status, SeekStatus::Success);
-        assert_eq!(state, 0);
-    }
-
-    // State with internal fields, so the target type differs from the state type
-    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-    struct SyncState {
-        value: i32,
-        needs_sync: bool,
-        synced_value: i32,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-    struct SyncStateTarget {
-        value: i32,
-    }
-
-    impl State for SyncState {
-        type Target = SyncStateTarget;
-    }
-
-    fn sync_increment(
-        mut state: View<SyncState>,
-        Target(tgt): Target<SyncState>,
-    ) -> View<SyncState> {
-        if state.value < tgt.value {
-            state.value += 1;
-            state.needs_sync = true;
-        }
-        state
-    }
-
-    fn sync_with_system_target(
-        mut state: View<SyncState>,
-        SystemTarget(tgt): SystemTarget<SyncState>,
-    ) -> Option<View<SyncState>> {
-        if !state.needs_sync {
-            return None;
-        }
-        state.needs_sync = false;
-        state.synced_value = tgt.value;
-        Some(state)
-    }
-
-    #[tokio::test]
-    async fn test_hook_extracts_system_target() {
-        init();
-
-        let worker = Worker::new()
-            .job("", update(sync_increment))
-            .hook(sync_with_system_target)
-            .initial_state(SyncState {
-                value: 0,
-                needs_sync: false,
-                synced_value: 0,
-            })
-            .unwrap();
-
-        let (state, status) = worker
-            .seek_target(SyncStateTarget { value: 2 })
-            .await
-            .unwrap();
-
-        assert_eq!(status, SeekStatus::Success);
-        assert_eq!(
-            state,
-            SyncState {
-                value: 2,
-                needs_sync: false,
-                synced_value: 2,
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn test_method_hook_propagates_system_target_to_children() {
-        init();
-
-        fn sync_method(state: View<SyncState>) -> Option<Vec<Task>> {
-            if !state.needs_sync {
-                return None;
-            }
-            Some(vec![sync_with_system_target.into_task()])
-        }
-
-        let worker = Worker::new()
-            .job("", update(sync_increment))
-            .job("", none(sync_with_system_target))
-            .hook(sync_method)
-            .initial_state(SyncState {
-                value: 0,
-                needs_sync: false,
-                synced_value: 0,
-            })
-            .unwrap();
-
-        let (state, status) = worker
-            .seek_target(SyncStateTarget { value: 2 })
-            .await
-            .unwrap();
-
-        assert_eq!(status, SeekStatus::Success);
-        assert_eq!(
-            state,
-            SyncState {
-                value: 2,
-                needs_sync: false,
-                synced_value: 2,
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn it_uses_the_current_state_as_system_target_when_running_tasks() {
-        init();
-
-        let worker = Worker::new()
-            .job("", update(sync_with_system_target))
-            .initial_state(SyncState {
-                value: 3,
-                needs_sync: true,
-                synced_value: 0,
-            })
-            .unwrap();
-
-        let (state, status) = worker
-            .run_task(sync_with_system_target.into_task())
-            .await
-            .unwrap();
-
-        assert_eq!(status, WorkflowStatus::Success);
-        assert_eq!(
-            state,
-            SyncState {
-                value: 3,
-                needs_sync: false,
-                synced_value: 3,
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn it_allows_running_atomic_tasks() {
-        #[derive(Debug, Serialize, Deserialize, PartialEq)]
-        struct Counters(HashMap<String, i32>);
-
-        impl State for Counters {
-            type Target = Self;
-        }
-
-        let worker = Worker::new()
-            .job("/{counter}", update(plus_one))
-            .job("/{counter}", update(plus_two))
-            .initial_state(Counters(HashMap::from([
-                ("one".to_string(), 1),
-                ("two".to_string(), 0),
-            ])))
-            .unwrap();
-
-        let task = plus_one.with_target(3).with_arg("counter", "one");
-        let (state, status) = worker.run_task(task).await.unwrap();
-
-        assert_eq!(status, WorkflowStatus::Success);
-        assert_eq!(
-            state,
-            Counters(HashMap::from([
-                ("one".to_string(), 2),
-                ("two".to_string(), 0),
-            ]))
-        );
-    }
-
-    #[tokio::test]
-    async fn it_allows_testing_compound_tasks() {
-        #[derive(Debug, Serialize, Deserialize, PartialEq)]
-        struct Counters(HashMap<String, i32>);
-
-        impl State for Counters {
-            type Target = Self;
-        }
-
-        let worker: Worker<Counters, _> = Worker::new()
-            .job("/{counter}", update(plus_one))
-            .job("/{counter}", update(plus_two))
-            .initial_state(Counters(HashMap::from([
-                ("one".to_string(), 0),
-                ("two".to_string(), 0),
-            ])))
-            .unwrap();
-
-        let task = plus_two.with_target(3).with_arg("counter", "one");
-        let (state, status) = worker.run_task(task).await.unwrap();
-
-        assert_eq!(status, WorkflowStatus::Success);
-        assert_eq!(
-            state,
-            Counters(HashMap::from([
-                ("one".to_string(), 2),
-                ("two".to_string(), 0),
-            ]))
-        );
-    }
-}
+mod tests;

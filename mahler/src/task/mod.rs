@@ -10,7 +10,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tracing::warn;
 
-use crate::description::Description;
+use crate::description::{DescribeFn, Description};
+use crate::error::Error;
 use crate::json::{Patch, Path};
 use crate::result::Result;
 use crate::runtime::{Channel, Context, System};
@@ -35,35 +36,39 @@ pub mod prelude {
 
 type ActionOutput = Pin<Box<dyn Future<Output = Result<Patch>> + Send>>;
 type DryRun = Arc<dyn Fn(&System, &Context) -> Result<Patch> + Send + Sync>;
-type Run = Arc<dyn Fn(&System, &Context, &Channel) -> ActionOutput + Send + Sync>;
+type Run = Arc<dyn Fn(&System, &Context) -> ActionOutput + Send + Sync>;
 type Expand = Arc<dyn Fn(&System, &Context) -> Result<Vec<Task>> + Send + Sync>;
-type Describe = Arc<dyn Fn(&Context) -> Result<String> + Send + Sync>;
 
-/// An atomic task
 #[derive(Clone)]
-pub struct Action {
+enum Kind {
+    /// An atomic task
+    Action {
+        /// Whether the action only accesses the state at its own path
+        scoped: bool,
+        dry_run: DryRun,
+        run: Run,
+    },
+    /// A compound task, i.e. a task that can be expanded into child tasks
+    Method { expand: Expand },
+}
+
+/// The application of a [`Handler`] to a context
+///
+/// A task is either atomic (an action), or compound (a method), that
+/// expands into other tasks.
+#[derive(Clone)]
+pub struct Task {
     id: Id,
-    scoped: bool,
     context: Context,
-    dry_run: DryRun,
-    run: Run,
-    describe: Describe,
+    describe: DescribeFn,
+    kind: Kind,
 }
 
-impl PartialEq for Action {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.scoped == other.scoped && self.context == other.context
-    }
-}
-
-impl Eq for Action {}
-
-impl fmt::Debug for Action {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Action")
+impl fmt::Debug for Task {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(if self.is_method() { "Method" } else { "Action" })
             .field("id", &self.id)
             .field("context", &self.context)
-            .field("scoped", &self.scoped)
             .finish()
     }
 }
@@ -72,117 +77,47 @@ fn default_description(id: Id, ctx: &Context) -> String {
     format!("{}({})", id, ctx.path)
 }
 
-impl Action {
-    pub(crate) fn new<H, T, I>(action: H, context: Context, scoped: bool) -> Self
-    where
-        H: Handler<T, Patch, I>,
-        I: Send + 'static,
-    {
-        let handler_clone = action.clone();
-        let id = action.id();
+impl Task {
+    fn new(id: Id, kind: Kind) -> Self {
         Self {
             id,
-            scoped,
-            context,
-            dry_run: Arc::new(move |system: &System, context: &Context| {
-                let effect = handler_clone.call(system, context, &Channel::detached());
-                effect.pure()
-            }),
-            run: Arc::new(
-                move |system: &System, context: &Context, channel: &Channel| {
-                    let effect = action.call(system, context, channel);
-
-                    Box::pin(async { effect.run().await })
-                },
-            ),
+            context: Context::default(),
             describe: Arc::new(move |context: &Context| Ok(default_description(id, context))),
+            kind,
         }
     }
 
-    /// Get the internal task context
-    pub(crate) fn context(&self) -> &Context {
-        &self.context
+    pub(crate) fn action<H, T>(handler: H, scoped: bool) -> Self
+    where
+        H: Handler<T, Patch>,
+    {
+        let dry_run_handler = handler.clone();
+        Self::new(
+            handler.id(),
+            Kind::Action {
+                scoped,
+                dry_run: Arc::new(move |system: &System, context: &Context| {
+                    dry_run_handler.call(system, context).pure()
+                }),
+                run: Arc::new(move |system: &System, context: &Context| {
+                    Box::pin(handler.call(system, context).run())
+                }),
+            },
+        )
     }
 
-    /// Get the unique identifier for the task
-    ///
-    /// The task id is the [`Handler`] type name
-    pub fn id(&self) -> Id {
-        self.id
-    }
-
-    /// Get the action operational domain, i.e. the path the action modifies/accesses
-    pub(crate) fn domain(&self) -> Path {
-        if self.scoped {
-            // if the task is scoped then return the task path
-            self.context.path.clone()
-        } else {
-            // otherwise return the root path
-            Path::from_static("")
-        }
-    }
-
-    /// Run the task on the system and return a list of changes
-    pub(crate) async fn run(&self, system: &System, channel: &Channel) -> Result<Patch> {
-        let Action { context, run, .. } = self;
-        (run)(system, context, channel).await
-    }
-
-    /// Simulate the effect of the task on the system
-    pub(crate) fn dry_run(&self, system: &System) -> Result<Patch> {
-        let Action {
-            context, dry_run, ..
-        } = self;
-        (dry_run)(system, context)
-    }
-}
-
-impl Display for Action {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        (self.describe)(&self.context)
-            .inspect_err(|e| warn!("failed to expand description for task {}: {}", self.id, e))
-            .unwrap_or_else(|_| default_description(self.id, &self.context))
-            .fmt(f)
-    }
-}
-
-/// A compound task, i.e. a task that can be expanded into child tasks
-#[derive(Clone)]
-pub struct Method {
-    id: Id,
-    context: Context,
-    expand: Expand,
-    describe: Describe,
-}
-
-impl fmt::Debug for Method {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Method")
-            .field("id", &self.id)
-            .field("context", &self.context)
-            .finish()
-    }
-}
-
-impl Method {
-    pub(crate) fn new<H, T>(method: H, context: Context) -> Self
+    pub(crate) fn method<H, T>(handler: H) -> Self
     where
         H: Handler<T, Vec<Task>>,
     {
-        let id = method.id();
-        Method {
-            id,
-            context,
-            expand: Arc::new(move |system: &System, context: &Context| {
-                method.call(system, context, &Channel::detached()).pure()
-            }),
-            describe: Arc::new(move |context: &Context| Ok(default_description(id, context))),
-        }
-    }
-
-    /// Get the internal context for the task
-    pub(crate) fn context(&self) -> &Context {
-        &self.context
+        Self::new(
+            handler.id(),
+            Kind::Method {
+                expand: Arc::new(move |system: &System, context: &Context| {
+                    handler.call(system, context).pure()
+                }),
+            },
+        )
     }
 
     /// Get the unique identifier for the task
@@ -190,105 +125,72 @@ impl Method {
     /// The task id is the [`Handler`] type name
     pub fn id(&self) -> Id {
         self.id
-    }
-
-    /// Expand the method into its component tasks
-    pub(crate) fn expand(&self, system: &System) -> Result<Vec<Task>> {
-        let Method {
-            context, expand, ..
-        } = self;
-        (expand)(system, context)
-    }
-}
-
-impl Display for Method {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        (self.describe)(&self.context)
-            .inspect_err(|e| warn!("failed to expand description for task {}: {}", self.id, e))
-            .unwrap_or_else(|_| default_description(self.id, &self.context))
-            .fmt(f)
-    }
-}
-
-/// Utility type to operate either with atomic or compound tasks
-///
-/// A task describes the application of a [`Handler`] to a context.
-#[derive(Debug, Clone)]
-pub enum Task {
-    /// An atomic task
-    Action(Action),
-    /// A compound task, i.e. a task that can be expanded into child tasks
-    Method(Method),
-}
-
-impl From<Action> for Task {
-    fn from(action: Action) -> Self {
-        Self::Action(action)
-    }
-}
-
-impl From<Method> for Task {
-    fn from(method: Method) -> Self {
-        Self::Method(method)
-    }
-}
-
-impl Task {
-    /// Get the unique identifier for the task
-    ///
-    /// The task id is the [`Handler`] type name
-    pub fn id(&self) -> Id {
-        match *self {
-            Self::Action(Action { id, .. }) => id,
-            Self::Method(Method { id, .. }) => id,
-        }
     }
 
     /// Return true if the task is a method
     pub fn is_method(&self) -> bool {
-        matches!(self, Task::Method(_))
+        matches!(self.kind, Kind::Method { .. })
     }
 
-    /// Get the internal path that the task applies to
-    pub(crate) fn path(&self) -> &Path {
-        match self {
-            Self::Action(Action { context, .. }) => &context.path,
-            Self::Method(Method { context, .. }) => &context.path,
-        }
+    pub(crate) fn context(&self) -> &Context {
+        &self.context
     }
 
     pub(crate) fn context_mut(&mut self) -> &mut Context {
-        match self {
-            Self::Action(Action { context, .. }) => context,
-            Self::Method(Method { context, .. }) => context,
+        &mut self.context
+    }
+
+    /// Get the task operational domain, i.e. the path the task modifies/accesses
+    ///
+    /// Unscoped actions and methods may access the whole state, so their domain is the root
+    pub(crate) fn domain(&self) -> Path {
+        match self.kind {
+            Kind::Action { scoped: true, .. } => self.context.path.clone(),
+            _ => Path::default(),
         }
     }
 
-    pub(crate) fn context(&mut self) -> &Context {
-        match self {
-            Self::Action(Action { context, .. }) => context,
-            Self::Method(Method { context, .. }) => context,
+    /// Simulate the effect of the action on the system
+    pub(crate) fn dry_run(&self, system: &System) -> Result<Patch> {
+        debug_assert!(matches!(&self.kind, Kind::Action { .. }));
+        match &self.kind {
+            Kind::Action { dry_run, .. } => dry_run(system, &self.context),
+            Kind::Method { .. } => Err(Error::internal(format!("{self} is not an action"))),
+        }
+    }
+
+    /// Run the action on the system and return a list of changes
+    pub(crate) async fn run(&self, system: &System, channel: Channel) -> Result<Patch> {
+        debug_assert!(matches!(&self.kind, Kind::Action { .. }));
+        match &self.kind {
+            Kind::Action { run, .. } => {
+                let context = self.context.clone().with_channel(channel);
+                run(system, &context).await
+            }
+            Kind::Method { .. } => Err(Error::internal(format!("{self} is not an action"))),
+        }
+    }
+
+    /// Expand the method into its component tasks
+    pub(crate) fn expand(&self, system: &System) -> Result<Vec<Task>> {
+        debug_assert!(matches!(&self.kind, Kind::Method { .. }));
+        match &self.kind {
+            Kind::Method { expand } => expand(system, &self.context),
+            Kind::Action { .. } => Err(Error::internal(format!("{self} is not a method"))),
         }
     }
 
     /// Set a target for the task
     ///
     /// This returns a result with an error if the serialization of the target fails
-    pub fn try_target<S: Serialize>(self, target: S) -> Result<Self> {
-        let target = serde_json::to_value(target)?;
-        Ok(match self {
-            Self::Action(mut action) => {
-                action.context = action.context.with_target_override(target);
-                Self::Action(action)
-            }
-            Self::Method(mut method) => {
-                method.context = method.context.with_target_override(target);
-                Self::Method(method)
-            }
-        })
+    pub fn try_target<S: Serialize>(mut self, target: S) -> Result<Self> {
+        self.context.target_override = Some(serde_json::to_value(target)?);
+        Ok(self)
     }
 
     /// Set a target for the task
+    ///
+    /// # Panics
     ///
     /// This function will panic if the serialization of the target fails
     ///
@@ -297,11 +199,11 @@ impl Task {
     ///
     /// fn foo() {}
     ///
-    /// // Assign the value of the `foo` path argument to the task.
     /// let task = foo.into_task().with_target(10);
     /// ```
     pub fn with_target<S: Serialize>(self, target: S) -> Self {
-        self.try_target(target).unwrap()
+        self.try_target(target)
+            .expect("task target should be serializable")
     }
 
     /// Set an argument for the task
@@ -314,42 +216,23 @@ impl Task {
     /// // Assign the value of the `foo` path argument to the task.
     /// let task = foo.into_task().with_arg("foo", "123");
     /// ```
-    pub fn with_arg(self, key: impl AsRef<str>, value: impl Into<String>) -> Self {
-        match self {
-            Self::Action(mut action) => {
-                action.context = action.context.with_arg(key, value);
-                Self::Action(action)
-            }
-            Self::Method(mut method) => {
-                method.context = method.context.with_arg(key, value);
-                Self::Method(method)
-            }
-        }
+    pub fn with_arg(mut self, key: impl AsRef<str>, value: impl Into<String>) -> Self {
+        self.context = self.context.with_arg(key, value);
+        self
     }
 
     /// Set a path for the task
     ///
     /// This is called by the planner, the path is obtained by finding the task by id on the
     /// planner domain and replacing the arguments set by the user
-    pub(crate) fn with_path(self, path: impl AsRef<str>) -> Self {
-        match self {
-            Self::Action(mut action) => {
-                action.context = action.context.with_path(path);
-                Self::Action(action)
-            }
-            Self::Method(mut method) => {
-                method.context = method.context.with_path(path);
-                Self::Method(method)
-            }
-        }
+    pub(crate) fn with_path(mut self, path: impl AsRef<str>) -> Self {
+        self.context = self.context.with_path(path);
+        self
     }
 
     /// Set a context for the task
     pub(crate) fn with_context(self, context: Context) -> Self {
-        match self {
-            Self::Action(task) => Self::Action(Action { context, ..task }),
-            Self::Method(task) => Self::Method(Method { context, ..task }),
-        }
+        Self { context, ..self }
     }
 
     /// Set a description for the task
@@ -360,10 +243,9 @@ impl Task {
     where
         D: Description<T>,
     {
-        let describe: Describe = Arc::new(move |ctx| description.call(ctx));
-        match self {
-            Self::Action(task) => Self::Action(Action { describe, ..task }),
-            Self::Method(task) => Self::Method(Method { describe, ..task }),
+        Self {
+            describe: Arc::new(move |ctx| description.call(ctx)),
+            ..self
         }
     }
 }
@@ -374,10 +256,10 @@ impl Display for Task {
     /// The description will be obtained from the [`Description`] handler set by calling
     /// [Job::with_description](`crate::job::Job::with_description`). If no description is set it defaults to `<task.id>(<task.path>)`
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Action(action) => action.fmt(f),
-            Self::Method(method) => method.fmt(f),
-        }
+        (self.describe)(&self.context)
+            .inspect_err(|e| warn!("failed to expand description for task {}: {}", self.id, e))
+            .unwrap_or_else(|_| default_description(self.id, &self.context))
+            .fmt(f)
     }
 }
 
@@ -479,7 +361,7 @@ mod tests {
     #[test]
     fn it_identifies_task_scoping_based_on_args() {
         let task = plus_one.with_target(1);
-        assert!(matches!(task, Task::Action(Action { scoped: true, .. })));
+        assert_eq!(task.with_path("/a").domain(), Path::from_static("/a"));
 
         #[derive(Serialize, Deserialize, Debug)]
         struct State {
@@ -502,7 +384,7 @@ mod tests {
         // The plus_one_sys uses the System extractor so
         // it is not scoped
         let task = plus_one_sys.with_target(1);
-        assert!(matches!(task, Task::Action(Action { scoped: false, .. })));
+        assert_eq!(task.with_path("/numbers/a").domain(), Path::default());
     }
 
     #[tokio::test]
@@ -510,9 +392,9 @@ mod tests {
         let system = System::try_from(0).unwrap();
         let task = plus_one.with_target(1);
 
-        if let Task::Action(action) = task {
+        {
             // Run the action
-            let changes = action.run(&system, &Channel::detached()).await.unwrap();
+            let changes = task.run(&system, Channel::default()).await.unwrap();
 
             // The referenced value was modified
             assert_eq!(
@@ -522,8 +404,6 @@ mod tests {
                 ]))
                 .unwrap()
             );
-        } else {
-            panic!("Expected an Action task");
         }
     }
 
@@ -532,9 +412,9 @@ mod tests {
         let system = System::try_from(0).unwrap();
         let task = plus_one_async_with_effect.with_target(1);
 
-        if let Task::Action(action) = task {
+        {
             // Run the action
-            let changes = action.run(&system, &Channel::detached()).await.unwrap();
+            let changes = task.run(&system, Channel::default()).await.unwrap();
 
             // The referenced value was modified
             assert_eq!(
@@ -544,8 +424,6 @@ mod tests {
                 ]))
                 .unwrap()
             );
-        } else {
-            panic!("Expected an Action task");
         }
     }
 
@@ -554,12 +432,10 @@ mod tests {
         let system = System::try_from(0).unwrap();
         let task = plus_one_async_with_error.with_target(1);
 
-        if let Task::Action(action) = task {
-            let res = action.run(&system, &Channel::detached()).await;
+        {
+            let res = task.run(&system, Channel::default()).await;
             assert!(res.is_err());
             assert_eq!(res.unwrap_err().to_string(), "some error happened");
-        } else {
-            panic!("Expected an Action task");
         }
     }
 
@@ -568,8 +444,8 @@ mod tests {
         let system = System::try_from(1).unwrap();
         let task = plus_one_async_with_error.with_target(2);
 
-        if let Task::Action(action) = task {
-            let changes = action.dry_run(&system).unwrap();
+        {
+            let changes = task.dry_run(&system).unwrap();
             assert_eq!(
                 changes,
                 from_value::<Patch>(json!([
@@ -577,8 +453,6 @@ mod tests {
                 ]))
                 .unwrap()
             );
-        } else {
-            panic!("Expected an Action task");
         }
     }
 
@@ -587,8 +461,8 @@ mod tests {
         let system = System::try_from(1).unwrap();
         let task = plus_one.with_target(2);
 
-        if let Task::Action(action) = task {
-            let changes = action.dry_run(&system).unwrap();
+        {
+            let changes = task.dry_run(&system).unwrap();
             assert_eq!(
                 changes,
                 from_value::<Patch>(json!([
@@ -596,8 +470,6 @@ mod tests {
                 ]))
                 .unwrap()
             );
-        } else {
-            panic!("Expected an Action task");
         }
     }
 
@@ -606,8 +478,8 @@ mod tests {
         let system = System::try_from(1).unwrap();
         let task = plus_one_async_with_effect.with_target(2);
 
-        if let Task::Action(action) = task {
-            let changes = action.dry_run(&system).unwrap();
+        {
+            let changes = task.dry_run(&system).unwrap();
             assert_eq!(
                 changes,
                 from_value::<Patch>(json!([
@@ -615,8 +487,6 @@ mod tests {
                 ]))
                 .unwrap()
             );
-        } else {
-            panic!("Expected an Action task");
         }
     }
 
@@ -639,6 +509,34 @@ mod tests {
         counter
     }
 
+    fn remove_counter(counter: View<i32>) -> IO<Option<i32>> {
+        with_io(counter, |counter| async move {
+            // The IO operation still has access to the value before it is deleted
+            assert_eq!(*counter, 1);
+            Ok(counter)
+        })
+        .map(View::delete)
+    }
+
+    #[tokio::test]
+    async fn it_allows_changing_the_view_type_after_io() {
+        let state = MySystem {
+            counters: [("a".to_string(), 1), ("b".to_string(), 0)].into(),
+        };
+        let system = System::try_from(state).unwrap();
+        let task = remove_counter.into_task().with_path("/counters/a");
+        let expected = from_value::<Patch>(json!([
+          { "op": "remove", "path": "/counters/a" },
+        ]))
+        .unwrap();
+
+        assert_eq!(task.dry_run(&system).unwrap(), expected);
+        assert_eq!(
+            task.run(&system, Channel::default()).await.unwrap(),
+            expected
+        );
+    }
+
     #[tokio::test]
     async fn it_modifies_system_sub_elements() {
         let state = MySystem {
@@ -648,9 +546,9 @@ mod tests {
         let system = System::try_from(state).unwrap();
         let task = update_counter.with_target(2).with_path("/counters/a");
 
-        if let Task::Action(action) = task {
+        {
             // Run the action
-            let changes = action.run(&system, &Channel::detached()).await.unwrap();
+            let changes = task.run(&system, Channel::default()).await.unwrap();
 
             // Only the referenced value was modified
             assert_eq!(
@@ -660,8 +558,6 @@ mod tests {
                 ]))
                 .unwrap()
             );
-        } else {
-            panic!("Expected an Action Task");
         }
     }
 
@@ -681,14 +577,12 @@ mod tests {
         let task = plus_two_with_option.with_target(1);
         let system = System::try_from(0).unwrap();
 
-        if let Task::Method(method) = task {
-            let res = method.expand(&system);
+        {
+            let res = task.expand(&system);
             assert!(res.is_err());
             let e = res.unwrap_err();
 
             assert_eq!(e.kind(), ErrorKind::ConditionNotMet);
-        } else {
-            panic!("Expected a method task");
         }
     }
 }

@@ -4,7 +4,8 @@
 //!
 //! A [handler](`crate::task::Handler`) is any function that accepts zero or more "extractors" as
 //! arguments and returns something that can be converted into an effect on the
-//! system. An extractor is a type that implements [FromSystem](`crate::runtime::FromSystem`).
+//! system. The available extractors are the types
+//! in this module.
 //!
 //! ```rust,no_run
 //! use mahler::state::State;
@@ -88,7 +89,7 @@
 //!
 //! # Human readable Job descriptions
 //!
-//! Some extractors implement [FromContext](`crate::runtime::FromContext`), this means that these
+//! Some extractors only need the task context: [`Target`], [`Args`] and [`Path`]. These
 //! extractors can be initialized without need to access to the system and can thus be used as part
 //! of [Job description](`crate::job::Description`).
 //!
@@ -120,3 +121,13 @@ pub use res::*;
 pub use system::*;
 pub use target::*;
 pub use view::*;
+
+use crate::error::{Error, ErrorKind};
+use crate::json::Value;
+use crate::result::Result;
+use crate::serde::de::DeserializeOwned;
+
+/// Deserialize an extractor argument from a borrowed JSON value
+fn deserialize<T: DeserializeOwned>(value: &Value) -> Result<T> {
+    T::deserialize(value).map_err(|e| Error::new(ErrorKind::CannotDeserializeArg, e))
+}

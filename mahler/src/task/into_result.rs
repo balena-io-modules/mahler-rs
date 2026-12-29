@@ -20,22 +20,20 @@ where
     }
 }
 
-impl From<()> for Effect<Patch, Error, ()> {
-    fn from(value: ()) -> Effect<Patch, Error, ()> {
-        Effect::of(value)
-            .with_io(|value| async move { Ok(value) })
-            .map(|_| Patch(vec![]))
+impl From<()> for Effect<Patch, Error> {
+    fn from(_: ()) -> Effect<Patch, Error> {
+        Effect::of(Patch(vec![]))
     }
 }
 
 /// Allow tasks to return a value that implements
 /// `IntoResult<Patch>`, e.g. View
-impl<I> From<I> for Effect<Patch, Error, I>
+impl<I> From<I> for Effect<Patch, Error>
 where
-    I: IntoResult<Patch> + Send + 'static,
+    I: IntoResult<Patch>,
 {
-    fn from(value: I) -> Effect<Patch, Error, I> {
-        Effect::of(value).and_then(move |o| o.into_result())
+    fn from(value: I) -> Effect<Patch, Error> {
+        Effect::from_result(value.into_result())
     }
 }
 

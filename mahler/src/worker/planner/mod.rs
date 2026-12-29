@@ -3,21 +3,21 @@ mod path_utils;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use tracing::{field, instrument, trace, trace_span, warn, Span};
 
 use crate::dag::Dag;
 use crate::error::{Error, ErrorKind};
-use crate::json::{Operation, OperationMatcher, Patch, PatchOperation, Path, Value};
+use crate::json::{OperationKind, OperationMatcher, Patch, PatchOperation, Path, Value};
 use crate::result::Result;
 use crate::runtime::{Context, System};
 use crate::state::State;
-use crate::system_ext::SystemExt;
-use crate::task::{Method, Task};
+use crate::task::Task;
 
 use super::domain::Domain;
 use super::workflow::{Ignored, WorkUnit, Workflow};
-use distance::Distance;
+pub(super) use distance::Distance;
 use path_utils::{
     domains_are_conflicting, longest_common_prefix, select_non_conflicting_prefer_prefixes,
 };
@@ -36,16 +36,16 @@ fn hash_state(state: &System) -> u64 {
 /// Build the list of candidate plans for one search iteration by evaluating each
 /// distance operation against matching jobs in the domain.
 fn build_candidates(
-    distance_operations: Vec<Operation>,
+    distance_operations: Vec<(Path, OperationKind)>,
     db: &Domain,
     cur_state: &System,
-    tgt: &Value,
+    tgt: &Arc<Value>,
     path_exceptions: &mut Vec<(Path, Option<String>)>,
 ) -> Result<Vec<Candidate>> {
     let mut candidates: Vec<Candidate> = Vec::new();
 
-    'ops: for op in distance_operations {
-        let path = op.path();
+    'ops: for (path, kind) in distance_operations {
+        let path = &path;
 
         // skip the path if any parent path has an exception
         if path_exceptions.iter().any(|(p, _)| p.is_prefix_of(path)) {
@@ -57,13 +57,13 @@ fn build_candidates(
             let context = Context {
                 path: path.clone(),
                 args,
-                target: tgt.clone(),
-                target_override: None,
+                target: Arc::clone(tgt),
+                ..Context::default()
             };
 
             // if there are any exceptions that apply to the context, add the path to
             // the list and skip the path
-            for exception in exceptions.filter(|e| e.operation().matches(&op)) {
+            for exception in exceptions.filter(|e| e.operation().matches_kind(kind)) {
                 if exception.test(cur_state, &context)? {
                     path_exceptions.push((path.clone(), exception.description(&context)?));
                     continue 'ops;
@@ -76,20 +76,21 @@ fn build_candidates(
             let context = Context {
                 path: path.clone(),
                 args,
-                target: tgt.clone(),
-                target_override: None,
+                target: Arc::clone(tgt),
+                ..Context::default()
             };
 
             // Look for jobs matching the operation
-            for job in jobs.filter(|j| j.operation().matches(&op)) {
+            for job in jobs.filter(|j| j.operation().matches_kind(kind)) {
                 let task = job.new_task(context.clone());
+                let is_method = task.is_method();
 
                 // Try applying this task to the current state
-                match try_task_into_workflow(&task, db, cur_state) {
+                match try_task_into_workflow(task, db, cur_state) {
                     Ok(plan) if !plan.changes.is_empty() => candidates.push(Candidate {
                         plan,
-                        path: task.path().clone(),
-                        is_method: task.is_method(),
+                        path: path.clone(),
+                        is_method,
                         operation: job.operation().clone(),
                     }),
                     // Skip the task if its condition is not met or it makes no changes
@@ -110,18 +111,16 @@ fn build_candidates(
 /// The search is greedy: at each step the best candidate is applied and the
 /// search never backtracks.
 ///
-/// The final state of the system can be obtained with [`Workflow::apply_changes`]
+/// Returns the workflow and the expected state of the system after running it
 #[instrument(level = "trace", skip_all, err(level = "trace"))]
 pub fn find_workflow_to_target<T>(
     db: &Domain,
     system: &System,
-    tgt: &T::Target,
-) -> Result<Option<Workflow>>
+    tgt: &Arc<Value>,
+) -> Result<Option<(Workflow, System)>>
 where
     T: State,
 {
-    let tgt = &serde_json::to_value(tgt)?;
-
     trace!(initial=%system, target=%tgt, "searching for workflow");
 
     let find_workflow_span = Span::current();
@@ -141,6 +140,7 @@ where
 
     // Number of steps applied to the plan so far
     let mut depth = 0;
+    visited_states.insert(hash_state(&cur_state));
     loop {
         // Prevent infinite recursion (e.g., from buggy tasks or recursive methods)
         if depth >= MAX_DEPTH {
@@ -149,15 +149,10 @@ where
         }
 
         // Normalize state: deserialize into the target type and re-serialize to remove internal fields
-        let cur = cur_state
-            .state::<T::Target>()
-            .and_then(|s| serde_json::to_value(s).map_err(Error::from))?;
-
-        visited_states.insert(hash_state(&cur_state));
+        let cur = cur_state.state_as::<T::Target>()?;
 
         // Compute the difference between current and target state
-        let skipped: Vec<Path> = path_exceptions.iter().map(|(p, _)| p.clone()).collect();
-        let distance = Distance::new(&cur, tgt, &skipped);
+        let distance = Distance::new(&cur, tgt, path_exceptions.iter().map(|(p, _)| p));
 
         // If there are no more operations, we've reached the goal
         if distance.is_empty() {
@@ -174,7 +169,7 @@ where
                 })
                 .collect();
 
-            return Ok(Some(workflow));
+            return Ok(Some((workflow, cur_state)));
         }
 
         if stalled {
@@ -212,7 +207,7 @@ where
             let mut new_state = cur_state.clone();
             new_state.patch(&Patch(plan.changes))?;
 
-            if !visited_states.contains(&hash_state(&new_state)) {
+            if visited_states.insert(hash_state(&new_state)) {
                 trace!(path=%path,op=%operation,partial_plan=%plan.dag, "selected candidate");
                 next = Some((new_state, plan.dag));
                 break;
@@ -250,7 +245,7 @@ pub fn find_workflow_for_task(mut task: Task, db: &Domain, system: &System) -> R
     // Set the correct path for the task
     let task = task.with_path(path);
 
-    let PartialPlan { dag, .. } = try_task_into_workflow(&task, db, system)?;
+    let PartialPlan { dag, .. } = try_task_into_workflow(task, db, system)?;
 
     Ok(Workflow::new(dag))
 }
@@ -270,60 +265,57 @@ struct PartialPlan {
 /// For primitive tasks, the workflow will just contain a single node, however
 /// for composite tasks, the workflow will create a Dag with concurrent branches
 /// depending on the operational domain of each sub-task.
-fn try_task_into_workflow(task: &Task, db: &Domain, cur_state: &System) -> Result<PartialPlan> {
-    match task {
-        Task::Action(action) => {
-            // Simulate the task and get the list of changes
-            let Patch(changes) = action.dry_run(cur_state)?;
+fn try_task_into_workflow(task: Task, db: &Domain, cur_state: &System) -> Result<PartialPlan> {
+    if !task.is_method() {
+        // Simulate the task and get the list of changes
+        let Patch(changes) = task.dry_run(cur_state)?;
+        let domain = BTreeSet::from([task.domain()]);
 
-            // Create a single node workflow, including a copy of the
-            // changes for validation during runtime
-            let dag = Dag::from(WorkUnit::new(action.clone(), changes.clone()));
-
-            Ok(PartialPlan {
-                dag,
-                changes,
-                domain: BTreeSet::from([action.domain()]),
-            })
-        }
-        Task::Method(method) => {
-            let mut plan_branches = Vec::new();
-            let mut domain = BTreeSet::new();
-            let mut changes = Vec::new();
-            let mut cur_state = cur_state.clone();
-
-            for task in expand_method_tasks(method, db, &cur_state)? {
-                // Run the task as if it was a sequential plan
-                let task_plan = try_task_into_workflow(&task, db, &cur_state)?;
-
-                // If the task domain conflicts with the cumulative domain from the
-                // branches, join the existing branches before continuing
-                let dag = if domains_are_conflicting(&domain, task_plan.domain.iter()) {
-                    Dag::new(std::mem::take(&mut plan_branches)).concat(task_plan.dag)
-                } else {
-                    task_plan.dag
-                };
-
-                let patch = Patch(task_plan.changes);
-                cur_state.patch(&patch)?;
-
-                changes.extend(patch.0);
-                domain.extend(task_plan.domain);
-                plan_branches.push(dag);
-            }
-
-            Ok(PartialPlan {
-                dag: Dag::new(plan_branches),
-                changes,
-                domain,
-            })
-        }
+        // Create a single node workflow, including a copy of the
+        // changes for validation during runtime
+        return Ok(PartialPlan {
+            dag: Dag::from(WorkUnit::new(task, changes.clone())),
+            changes,
+            domain,
+        });
     }
+
+    // expand before copying the state, as expansion fails when the method condition is not met
+    let children = expand_method_tasks(&task, db, cur_state)?;
+
+    let mut plan_branches = Vec::new();
+    let mut domain = BTreeSet::new();
+    let mut changes = Vec::new();
+    let mut cur_state = cur_state.clone();
+
+    for child in children {
+        // Run the task as if it was a sequential plan
+        let child_plan = try_task_into_workflow(child, db, &cur_state)?;
+
+        // If the task domain conflicts with the cumulative domain from the
+        // branches, join the existing branches before continuing
+        let dag = if domains_are_conflicting(&domain, child_plan.domain.iter()) {
+            Dag::new(std::mem::take(&mut plan_branches)).concat(child_plan.dag)
+        } else {
+            child_plan.dag
+        };
+
+        cur_state.patch(&child_plan.changes)?;
+        changes.extend(child_plan.changes);
+        domain.extend(child_plan.domain);
+        plan_branches.push(dag);
+    }
+
+    Ok(PartialPlan {
+        dag: Dag::new(plan_branches),
+        changes,
+        domain,
+    })
 }
 
 /// Expand a method into its enriched child tasks, propagating arguments and resolving
 /// each task against the domain to attach the correct path and description.
-fn expand_method_tasks(method: &Method, db: &Domain, cur_state: &System) -> Result<Vec<Task>> {
+fn expand_method_tasks(method: &Task, db: &Domain, cur_state: &System) -> Result<Vec<Task>> {
     // Get the list of referenced tasks
     let tasks = method.expand(cur_state)?;
 
@@ -356,7 +348,7 @@ fn expand_method_tasks(method: &Method, db: &Domain, cur_state: &System) -> Resu
 
         // The global target is the same for every task so we propagate it
         // to the child task
-        *t_target = m_target.clone();
+        *t_target = Arc::clone(m_target);
 
         // Find the job path on the domain list, pass the argument for path matching
         // this will remove any unused arguments in the path
@@ -371,7 +363,9 @@ fn expand_method_tasks(method: &Method, db: &Domain, cur_state: &System) -> Resu
             .ok_or(Error::internal(format!("should find a job for {path}")))?;
 
         // Get a copy of the task for the final list
-        let task = job.new_task(t.context().to_owned()).with_path(path);
+        let task = job
+            .new_task(std::mem::take(t.context_mut()))
+            .with_path(path);
 
         extended_tasks.push(task);
     }
