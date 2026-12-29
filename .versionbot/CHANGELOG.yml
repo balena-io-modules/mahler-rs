@@ -1,4 +1,417 @@
 - commits:
+    - subject: Reject serde attributes in the State derive
+      hash: 6adb919c8413dd3e4f7a8864e057bcbfc4e43693
+      body: >
+        When another derive such as schemars' JsonSchema registers the serde
+
+        helper, user serde attributes reached the generated Target but not the
+
+        private remote type used for the State, so their JSON diverged and
+
+        planning failed or used the wrong paths. The attributes cannot be
+        applied
+
+        to both sides consistently (e.g. `with` functions target the field type,
+
+        not its Target), so the derive now rejects them.
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Make the IO representation opaque
+      hash: e296009732e27871e0fcdf2f760b43f0328f7bd6
+      body: |
+        Replace the public IO enum and its Outcome wrapper with a struct holding
+        a private Result. IO values are only built with with_io and IO::abort
+        (or enforce!), so nothing outside the module needs the variants.
+
+        Also allow IO map and and_then to change the view type. This lets a
+        task use a value in its IO operation and delete it from the state
+        afterwards, e.g. with_io(view, ...).map(View::delete).
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Change MSRV to 1.85
+      hash: 932125915b22061d576587416ad4770f0b55728e
+      body: |
+        Needed by tokio and tokio-util
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Reduce the public surface of the json module
+      hash: f1ae55ce4f72144c56b4134087857cd175b03f76
+      body: |
+        mahler::json now only exports Operation, Path and Value, which are
+        used by Worker::distance, Workflow::exceptions and sensor streams. The
+        json_patch re-exports, OperationMatcher and PathArgs are now internal,
+        as are Job::operation and Exception::operation.
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Make the runtime module private
+      hash: 732dc2bcf0101d6369fd8cd69147d1162b8eaf80
+      body: |
+        FromSystem and FromContext can no longer be implemented outside the
+        crate. Extractors declare whether they are scoped, which the planner
+        relies on to detect conflicts between concurrent tasks, so external
+        implementations could silently produce invalid plans. Context, System,
+        Channel and Resources are now internal; Id remains available as
+        mahler::task::Id.
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Avoid redundant copies of paths and patch values
+      hash: e60855dcd3e8523bcbf9cb0647fff5f6eec11eda
+      body: |
+        - Add `From<PointerBuf>` for `Path` so owned pointers are moved instead
+          of copied, in `Operation::from` and `Context::with_path`.
+        - Move the serialized value into the patch created by `View` instead of
+          cloning it.
+        - Share the description function type between tasks and exceptions.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Felipe Lalanne
+      nested: []
+    - subject: Remove redundant public methods
+      hash: 15185f2206c93b74d6914ed2eab317785c0a31db
+      body: |
+        Each of these duplicated another way to do the same thing:
+
+        - `Worker::use_resource`, a `&mut self` copy of `Worker::resource`
+        - `Context::with_target_override`, unused, as tasks set their target
+          with `Task::with_target`
+        - `Deref`/`DerefMut` on `AggregateError`, whose list is public
+        - `is_empty` on `List`, `Set` and `Map`, which they already get through
+          `Deref`
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Share the post-planning flow of seek_target and run_task
+      hash: 4816eb89e3fcb242c1747246485102cf3ab8f74a
+      body: |
+        Both methods repeated the same steps after planning: return early for
+        an empty workflow, log the search time and the ignored operations, and
+        execute. These steps now live in `Worker::execute`.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Felipe Lalanne
+      nested: []
+    - subject: Parse each field once in the State derive
+      hash: d3cb4981a85d193b97f5106a3d036e7af5c7046e
+      body: |
+        Named fields were parsed up to three times to build the remote type,
+        the target fields and their serde attributes. They are now built in a
+        single pass. Unit structs and enums share the code that makes a type
+        its own target.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Felipe Lalanne
+      nested: []
+    - subject: Rebuild the Args deserializer on serde's helpers
+      hash: d3138f88a64afb6b4e41479f318ebd83c4241657
+      body: |
+        The path argument deserializer was a copy of axum's, with its own map,
+        sequence and key deserializers and a detailed error type that was never
+        exposed, as `Args` reports every failure as `CannotDeserializeArg`.
+
+        It is now a single-value deserializer that parses with `FromStr`, used
+        through serde's `MapDeserializer` and `SeqDeserializer`. It supports the
+        same types: scalars, strings, unit enums, newtypes, tuples, sequences
+        (including of `(name, value)` pairs), maps and structs.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Felipe Lalanne
+      nested: []
+    - subject: Skip sensor subscriptions when the worker has no sensors
+      hash: f022737f7b367951559ede3d0e076d03412d59f8
+      body: |
+        Applying a patch walked every changed subtree and looked up each path
+        in the sensor router, even when no sensors were registered. The walk is
+        now skipped when the router is empty.
+
+        The write lock is also downgraded once the patch is applied, so running
+        tasks can read the new state while subscriptions are updated and the
+        state is deserialized.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Felipe Lalanne
+      nested: []
+    - subject: Avoid repeated work and copies while planning
+      hash: b853da62dc427e96a4a9e6981a7b29212071b33a
+      body: |
+        - Serialize the target once per search, and reuse it for the hooks.
+        - Add `System::state_as` to replace three copies of the code that
+          normalizes the state through the target type, and reuse `Distance` in
+          `Worker::distance`.
+        - Pass tasks to the planner by value instead of cloning them for every
+          evaluated candidate.
+        - Expand a method before copying the state, as expansion fails whenever
+          the method condition is not met.
+        - Generate worker ids from a counter, and only stamp them on the
+          workflows the worker returns.
+        - Store job routes as `&'static str`.
+
+        `Workflow::exceptions` now returns a slice, and the unused
+        `Workflow::worker_id` is removed.
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Copy the system state only if a running task flushes changes
+      hash: beec2976afb364cc8b7c95d06dd7d8a84b0d1e24
+      body: |
+        `WorkUnit::run` cloned the full system state and the value at the task
+        path for every executed task, but both are only needed to roll back a
+        task that fails after sending intermediate changes.
+
+        The rollback point is now borrowed from the input until the task
+        commits, and the local copy of the system state is created when the
+        task sends its first change. A task that fails without sending changes
+        has nothing to roll back.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Felipe Lalanne
+      nested: []
+    - subject: Let Res dereference to the resource
+      hash: 336336c2861952240eed4b1f838738cceccbc57e
+      body: |
+        Handlers had to unwrap every resource with
+        `res.as_ref().expect(...)`. `Res<R>` now dereferences to `R`.
+
+        Resources are still not required for planning, so a worker without its
+        resources configured (e.g. in a test environment without a database)
+        can find workflows. Instead, extraction fails with the new
+        `ErrorKind::MissingResource` when the worker runs the task, before the
+        handler is called. `Context::is_running` tells the two phases apart.
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Move the worker channel into the task Context
+      hash: 8fb1d868920ecf904f9a4b2b6265475b1e4c3bfe
+      body: >
+        Only `View` uses the channel to the worker, but every extractor,
+        handler,
+
+        exception, sensor and description had to accept it, and planning code
+
+        passed `Channel::detached()` everywhere. The channel is now part of the
+
+        `Context`, connected only when the worker runs the task, so
+
+        `FromSystem::from_system` takes just the system and the context.
+
+
+        Custom extractors can reach the channel with `Context::channel`.
+
+        `Channel::detached` is removed in favour of `Channel::default`, and
+
+        `Context` no longer implements `PartialEq`, as the channel cannot be
+
+        compared.
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Share resources between copies of the system state
+      hash: 5d8826a54959406af2e98f96d250461b973b2924
+      body: |
+        Resources never change after the worker is initialized, but every copy
+        of the system state (one per planning candidate, method expansion and
+        executed task) cloned the resource map. The map is now kept behind an
+        `Arc`.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Felipe Lalanne
+      nested: []
+    - subject: Use tokio and tokio-util primitives instead of custom wrappers
+      hash: 39f0672fc243b13a257ca2f2b850819297b4d23b
+      body: |
+        `Interrupt` and `AutoInterrupt` are replaced by tokio-util's
+        `CancellationToken` and its drop guard, and the `Reader`/`Writer`
+        wrappers by a plain `tokio::sync::RwLock`. The `dag::Task` trait uses a
+        native async method, which removes the async-trait dependency.
+
+        The only remaining primitive is the acknowledged channel, so the `sync`
+        module becomes a single crate-private file. This removes the public
+        `mahler::sync::Interrupt` type.
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Move the worker tests into their own file
+      hash: 5532b9e889186205c452acb9d3b8f4b49358237d
+      body: |
+        The tests were more than half of worker/mod.rs. They now live in
+        worker/tests.rs, as the planner tests already do.
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Felipe Lalanne
+      nested: []
+    - subject: Derive serde for Path, Operation and the state collections
+      hash: 59662cf2ea784c5dca0ba11fd22b006926ae9fca
+      body: ""
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Felipe Lalanne
+      nested: []
+    - subject: Use serde derive in the State derive macro
+      hash: 06458e95b75d7f313a7354e59e082bb4c7af4aa7
+      body: |
+        The State macro now generates a serde remote mirror of the type and
+        derives Serialize/Deserialize through it, instead of hand-writing the
+        visitor code. mahler depends on serde (with derive) instead of
+        serde_core, and re-exports it as mahler::serde so users still don't
+        need their own serde dependency.
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Remove the input type parameter from Effect
+      hash: 236d6e883910f47076352337b5161e5e9e1315e3
+      body: |
+        Effect stored its input separately along with two closures consuming
+        it, one for planning and one for runtime, which required tracking the
+        input type through Handler, the job constructors and IntoHook. An
+        effect is now a single thunk run in either pure or IO mode, where the
+        pure mode always completes immediately. This removes the third type
+        parameter from Effect and Handler, drops the unused Effect::map_io, and
+        IO::map/and_then/map_err no longer require Clone closures.
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Simplify the domain router and planner bookkeeping
+      hash: 6def418586e0d7be9299e6adc60891c5ee9ef11a
+      body: |
+        - Rewrite Domain::find_path as a single pass over the route, removing
+          the placeholder substitution that could collide with route text
+        - Share job and exception route handling through a Routes<T> helper
+        - Hash each planner state once instead of twice per iteration
+        - Return the final planned state from the planner, so find_workflow
+          plans hooks against it instead of replaying the workflow
+        - Fix a lost wakeup in Interrupt::wait when triggered between the flag
+          check and the wait
+        - Remove the unused System::inner_state_mut
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Felipe Lalanne
+      nested: []
+    - subject: Replace per-trait arity macros with CallWith
+      hash: f52ac61645a47748c9e10381b0e71d4bd4fde178
+      body: |
+        Handler (actions and methods), ExceptionHandler, SensorBuilder and
+        Description each had their own per-arity macro, with argument limits
+        drifting between 8 and 16. A single CallWith/CallWithContext trait now
+        extracts the arguments and calls the function, and the handler traits
+        are blanket impls over it. Every handler kind accepts up to 16
+        extractors.
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Deduplicate the worker runtime
+      hash: 01e238e036c1471a344b3c003371f9620f3f3075
+      body: |
+        - Apply workflow patches and sensor values through one
+          StreamState::apply, which patches, updates sensor subscriptions and
+          deserializes under a single write lock without cloning the system.
+          Sensor values now also refresh subscriptions of child paths
+        - Share child path iteration between sensor subscriptions and the
+          planner distance (json::children)
+        - Remove the internal WorkflowStatus mirror of dag::ExecutionStatus and
+          make the DAG executor (Task trait, execute) crate-private
+        - Remove the SeekTarget, RunTask, FindWorkflow and FindPlan traits on
+          Result<Worker>; call the Worker methods after `initial_state(..)?`
+        - Make find_workflow build on find_plan and share the execution tail of
+          seek_target and run_task
+        - Merge View::flush/commit and Channel::send/send_and_commit
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Unify Task and share the planning target
+      hash: 17ed99633f2db47ac10697cf3a3341c158248235
+      body: >
+        - Replace the Task enum and the duplicated Action/Method structs with a
+          single Task struct holding a private Kind. The public Action and
+          Method types are removed; Task keeps its builder API
+        - Store the global target in Context as Arc<Value>, so creating a task
+          during planning no longer deep-copies the whole target
+        - Add Context::local_target and a blanket FromSystem impl for
+        FromContext
+          extractors, removing five forwarding impls and the duplicated
+          override-or-resolve logic in Target and RawTarget
+        - Deserialize extractors and System::state from a borrowed Value instead
+          of cloning the value first
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+    - subject: Simplify JSON path helpers and the planner distance
+      hash: 954551f94575178888acc09caa89e88eadcc96f9
+      body: |
+        - Use jsonptr's `starts_with` and `intersection` for path prefix checks
+          instead of collecting tokens into vectors
+        - Store distance operations as (path, kind) so the planner no longer
+          clones target subtrees for every ancestor of every change
+        - Build descendant paths with `with_trailing_token`, which escapes keys
+          containing `/` or `~` (previously wrong paths or a panic)
+        - Derive `Operation` Display from Serialize and its ordering from Path
+        - Delegate List/Set/Map serde to the inner std collections and remove
+          the identity `StateDeserializer` seed
+      footer:
+        Change-type: patch
+        change-type: patch
+      author: Felipe Lalanne
+      nested: []
+    - subject: Merge mahler-core into mahler
+      hash: 47bd1f1d9a2e0b46beb3e506afe69480808a4d31
+      body: |
+        The mahler-core crate was only consumed through re-exports from mahler,
+        and it depended on mahler for its own doctests. Moving its modules into
+        mahler removes the facade layer and the SystemExt workaround for the
+        crate boundary. The dag!, seq! and par! macros now refer to
+        $crate::dag::Dag, so callers no longer need to import Dag.
+      footer:
+        Change-type: minor
+        change-type: minor
+      author: Felipe Lalanne
+      nested: []
+  version: 0.29.0
+  title: ""
+  date: 2026-12-29T19:35:33.272Z
+- commits:
     - subject: Set the global target when running tasks/hooks.
       hash: 283017ae4ff0cb595a3585bca6ba54dc62afe323
       body: >

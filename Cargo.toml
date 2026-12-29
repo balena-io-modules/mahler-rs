@@ -3,7 +3,7 @@ members = [ "mahler", "mahler-derive" ]
 resolver = "2"
 
 [workspace.package]
-version = "0.28.0"
+version = "0.29.0"
 edition = "2021"
 repository = "https://github.com/balena-io-modules/mahler-rs"
 license = "Apache-2.0"
